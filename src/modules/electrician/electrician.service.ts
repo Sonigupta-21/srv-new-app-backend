@@ -83,16 +83,42 @@ export class ElectricianService {
     return new Map(rows.map((row: any) => [row.userId, Number(row.count)]));
   }
 
+  private async getRedeemedPointTotals(ids: string[]): Promise<Map<string, number>> {
+    if (!ids.length) return new Map();
+    const rows = await this.walletRepository
+      .createQueryBuilder('wallet')
+      .select('wallet.userId', 'userId')
+      .addSelect('COALESCE(SUM(ABS(wallet.amount)), 0)', 'totalRedeemedPoints')
+      .where('wallet.userRole = :role', { role: UserRole.ELECTRICIAN })
+      .andWhere('wallet.type = :type', { type: 'debit' })
+      .andWhere('wallet.source = :source', { source: 'redemption' })
+      .andWhere('wallet.userId IN (:...ids)', { ids })
+      .groupBy('wallet.userId')
+      .getRawMany();
+    return new Map(rows.map((row: any) => [row.userId, Number(row.totalRedeemedPoints ?? 0)]));
+  }
+
   private async getScanActivity(
     electricianIds: string[],
-  ): Promise<Map<string, { lastScanAt: Date | null; scansLast7Days: number; totalScans: number }>> {
+  ): Promise<Map<string, { lastScanAt: Date | null; scansLast7Days: number; scansLast30Days: number; scanDaysLast30Days: number; scanDaysLast60Days: number; scanWeeksLast28Days: number; totalScans: number }>> {
     if (electricianIds.length === 0) return new Map();
 
     const rows = await this.scanRepository.query(
       `SELECT "userId",
               MAX("scannedAt") AS "lastScanAt",
               COUNT(*)::int AS "totalScans",
-              COUNT(*) FILTER (WHERE "scannedAt" >= now() - interval '7 days')::int AS "scansLast7Days"
+              COUNT(*) FILTER (WHERE "scannedAt" >= now() - interval '7 days')::int AS "scansLast7Days",
+              COUNT(*) FILTER (WHERE "scannedAt" >= now() - interval '30 days' AND "scannedAt" <= now())::int AS "scansLast30Days",
+              COUNT(DISTINCT ("scannedAt" AT TIME ZONE 'Asia/Kolkata')::date)
+                FILTER (WHERE "scannedAt" >= ((((now() AT TIME ZONE 'Asia/Kolkata')::date - 29)::timestamp) AT TIME ZONE 'Asia/Kolkata')
+                  AND "scannedAt" <= now())::int AS "scanDaysLast30Days",
+              COUNT(DISTINCT ("scannedAt" AT TIME ZONE 'Asia/Kolkata')::date)
+                FILTER (WHERE "scannedAt" >= ((((now() AT TIME ZONE 'Asia/Kolkata')::date - 59)::timestamp) AT TIME ZONE 'Asia/Kolkata')
+                  AND "scannedAt" <= now())::int AS "scanDaysLast60Days",
+              COUNT(DISTINCT (((now() AT TIME ZONE 'Asia/Kolkata')::date -
+                ("scannedAt" AT TIME ZONE 'Asia/Kolkata')::date) / 7))
+                FILTER (WHERE "scannedAt" >= ((((now() AT TIME ZONE 'Asia/Kolkata')::date - 27)::timestamp) AT TIME ZONE 'Asia/Kolkata')
+                  AND "scannedAt" <= now())::int AS "scanWeeksLast28Days"
        FROM "scans"
        WHERE "role" = $1 AND "userId" = ANY($2::text[])
        GROUP BY "userId"`,
@@ -102,21 +128,30 @@ export class ElectricianService {
     return new Map(rows.map((row: any) => [row.userId, {
       lastScanAt: row.lastScanAt ? new Date(row.lastScanAt) : null,
       scansLast7Days: Number(row.scansLast7Days ?? 0),
+      scansLast30Days: Number(row.scansLast30Days ?? 0),
+      scanDaysLast30Days: Number(row.scanDaysLast30Days ?? 0),
+      scanDaysLast60Days: Number(row.scanDaysLast60Days ?? 0),
+      scanWeeksLast28Days: Number(row.scanWeeksLast28Days ?? 0),
       totalScans: Number(row.totalScans ?? 0),
     }]));
   }
 
-  private withScanActivity(electrician: Electrician, activity?: { lastScanAt: Date | null; scansLast7Days: number; totalScans: number }) {
+  private withScanActivity(electrician: Electrician, activity?: { lastScanAt: Date | null; scansLast7Days: number; scansLast30Days: number; scanDaysLast30Days: number; scanDaysLast60Days: number; scanWeeksLast28Days: number; totalScans: number }) {
     const lastScanAt = activity?.lastScanAt ?? null;
     return {
       ...this.serialize(electrician),
       totalScans: activity?.totalScans ?? 0,
       lastScanAt,
       scansLast7Days: activity?.scansLast7Days ?? 0,
+      scansLast30Days: activity?.scansLast30Days ?? 0,
+      scanDaysLast30Days: activity?.scanDaysLast30Days ?? 0,
+      scanDaysLast60Days: activity?.scanDaysLast60Days ?? 0,
+      scanWeeksLast28Days: activity?.scanWeeksLast28Days ?? 0,
       activityStatus: getElectricianActivityStatus({
         accountStatus: electrician.status,
-        joinedDate: electrician.joinedDate,
-        lastScanAt,
+        scanDaysLast30Days: activity?.scanDaysLast30Days ?? 0,
+        scanDaysLast60Days: activity?.scanDaysLast60Days ?? 0,
+        firstAppLoginAt: electrician.firstAppLoginAt,
       }),
     };
   }
@@ -352,49 +387,20 @@ export class ElectricianService {
       throw new BadRequestException('Invalid electrician activity status');
     }
 
-    if (activityStatus) {
-      const hasRecentScan = (days: 7 | 30) =>
-        `EXISTS (
-          SELECT 1 FROM "scans" "activityScan"
-          WHERE "activityScan"."userId" = electrician.id::text
-            AND "activityScan"."role" = :activityRole
-            AND "activityScan"."scannedAt" >= now() - interval '${days} days'
-        )`;
-      const accountAllowsActivity =
-        'electrician.status NOT IN (:...inactiveAccountStatuses)';
-
-      if (activityStatus === 'proactive') {
-        queryBuilder.andWhere(
-          `${accountAllowsActivity} AND ${hasRecentScan(7)}`,
-          {
-            activityRole: UserRole.ELECTRICIAN,
-            inactiveAccountStatuses: [UserStatus.INACTIVE, UserStatus.SUSPENDED],
-          },
-        );
-      } else if (activityStatus === 'active') {
-        queryBuilder.andWhere(
-          `${accountAllowsActivity}
-           AND NOT ${hasRecentScan(7)}
-           AND (${hasRecentScan(30)} OR electrician.joinedDate >= now() - interval '30 days')`,
-          {
-            activityRole: UserRole.ELECTRICIAN,
-            inactiveAccountStatuses: [UserStatus.INACTIVE, UserStatus.SUSPENDED],
-          },
-        );
-      } else {
-        queryBuilder.andWhere(
-          `(electrician.status IN (:...inactiveAccountStatuses)
-            OR (
-              NOT ${hasRecentScan(30)}
-              AND (electrician.joinedDate IS NULL OR electrician.joinedDate < now() - interval '30 days')
-            ))`,
-          {
-            activityRole: UserRole.ELECTRICIAN,
-            inactiveAccountStatuses: [UserStatus.INACTIVE, UserStatus.SUSPENDED],
-          },
-        );
-      }
-    }
+      const windowStart = `((((now() AT TIME ZONE 'Asia/Kolkata')::date - 59)::timestamp) AT TIME ZONE 'Asia/Kolkata')`;
+      const recentScan = `EXISTS (SELECT 1 FROM "scans" s
+        WHERE s."userId" = electrician.id::text AND s."role" = :activityRole
+          AND s."scannedAt" >= ${windowStart} AND s."scannedAt" <= now())`;
+      const monthStart = `((((now() AT TIME ZONE 'Asia/Kolkata')::date - 29)::timestamp) AT TIME ZONE 'Asia/Kolkata')`;
+      const frequentScans = `(SELECT COUNT(DISTINCT (s."scannedAt" AT TIME ZONE 'Asia/Kolkata')::date) FROM "scans" s
+        WHERE s."userId" = electrician.id::text AND s."role" = :activityRole
+          AND s."scannedAt" >= ${monthStart} AND s."scannedAt" <= now()) > 15`;
+      const eligible = 'electrician.status NOT IN (:...inactiveAccountStatuses) AND electrician.firstAppLoginAt IS NOT NULL';
+      const conditions = {
+        proactive: `(${eligible}) AND ${recentScan} AND ${frequentScans}`,
+        active: `(${eligible}) AND ${recentScan} AND NOT (${frequentScans})`,
+        inactive: `(electrician.status IN (:...inactiveAccountStatuses) OR electrician.firstAppLoginAt IS NULL OR NOT ${recentScan})`,
+      };
 
     if (kycStatus) {
       queryBuilder.andWhere('electrician.kycStatus = :kycStatus', { kycStatus });
@@ -424,12 +430,6 @@ export class ElectricianService {
       queryBuilder.andWhere('electrician.bankLinked = :bankLinked', { bankLinked });
     }
 
-    if (appInstalled === true) {
-      queryBuilder.andWhere('electrician.firstAppLoginAt IS NOT NULL');
-    } else if (appInstalled === false) {
-      queryBuilder.andWhere('electrician.firstAppLoginAt IS NULL');
-    }
-
     if (welcomeBonus) {
       queryBuilder.andWhere((subQuery) => {
         const welcomeScan = subQuery
@@ -452,7 +452,7 @@ export class ElectricianService {
     // The UI sends dateField=installed for app-install shortcuts. Keep this
     // explicit so an "All App Status" selection cannot silently switch the
     // same date picker back to account registration date.
-    const filterByInstallDate = dateField === 'installed' || appInstalled === true;
+    const filterByInstallDate = dateField === 'installed' || (dateField == null && appInstalled === true);
     if (filterByInstallDate) {
       queryBuilder.andWhere('electrician.firstAppLoginAt IS NOT NULL');
     }
@@ -473,6 +473,22 @@ export class ElectricianService {
       );
     }
 
+    // Summaries share the list predicates, except for the two summary filters.
+    const activityParameters = {
+      activityRole: UserRole.ELECTRICIAN,
+      inactiveAccountStatuses: [UserStatus.INACTIVE, UserStatus.SUSPENDED],
+    };
+    const summaryRow = await queryBuilder.clone()
+      .select('COUNT(DISTINCT electrician.id)::int', 'total')
+      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.firstAppLoginAt IS NOT NULL)::int', 'installed')
+      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.firstAppLoginAt IS NULL)::int', 'notInstalled')
+      .addSelect(`COUNT(DISTINCT electrician.id) FILTER (WHERE ${conditions.inactive})::int`, 'inactive')
+      .setParameters(activityParameters)
+      .getRawOne<{ total: number; installed: number; notInstalled: number; inactive: number }>();
+    if (activityStatus) queryBuilder.andWhere(conditions[activityStatus], activityParameters);
+    if (appInstalled === true) queryBuilder.andWhere('electrician.firstAppLoginAt IS NOT NULL');
+    if (appInstalled === false) queryBuilder.andWhere('electrician.firstAppLoginAt IS NULL');
+
     queryBuilder
       .orderBy(filteredDateColumn, 'DESC')
       .addOrderBy('electrician.id', 'ASC')
@@ -492,7 +508,7 @@ export class ElectricianService {
       dealerCode: (e as any).dealer?.dealerCode ?? e.fallbackDealerCode ?? null,
     } as Electrician & { dealerName?: string | null; dealerPhone?: string | null; dealerCode?: string | null }, scanActivity.get(e.id)));
 
-    return { data, total, page, limit, totalPages: Math.ceil(total / limit) };
+    return { data, total, page, limit, totalPages: Math.ceil(total / limit), summary: summaryRow };
   }
 
   async findOne(id: string) {
@@ -1175,22 +1191,58 @@ export class ElectricianService {
     return { categories: rows.map(r => r.subCategory).filter(Boolean) };
   }
 
-  async getTop(from: string, to: string, sortBy: string = 'points', limit: number = 10) {
+  async getTop(from: string, to: string, sortBy: string = 'points', limit: number = 10, dealerId?: string) {
     const now = new Date();
     const fallbackFrom = new Date(now);
     fallbackFrom.setDate(fallbackFrom.getDate() - 30);
     fallbackFrom.setHours(0, 0, 0, 0);
 
     const allTime = from === 'all';
-    const fromDate = allTime ? new Date(0) : from ? new Date(from) : fallbackFrom;
-    const toDate = to ? new Date(to) : now;
+    const parseDateBoundary = (value: string | undefined, endOfDay: boolean) => {
+      if (!value) return null;
+      if (/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00.000'}+05:30`);
+      }
+      return new Date(value);
+    };
+    const fromDate = allTime ? new Date(0) : parseDateBoundary(from, false) ?? fallbackFrom;
+    const toDate = parseDateBoundary(to, true) ?? now;
     if (Number.isNaN(fromDate.getTime())) {
       fromDate.setTime(fallbackFrom.getTime());
     }
     if (Number.isNaN(toDate.getTime())) {
       toDate.setTime(now.getTime());
     }
-    toDate.setHours(23, 59, 59, 999);
+
+    const electricianQuery = this.electricianRepository
+      .createQueryBuilder('e')
+      .where('1=1');
+
+    if (dealerId) {
+      const dealer = await this.dealerRepository.findOne({ where: { id: dealerId } });
+      if (!dealer) throw new NotFoundException('Dealer not found');
+      electricianQuery.andWhere(
+        `(e.dealerId = :dealerId OR (
+          e.dealerId IS NULL AND (
+            (NULLIF(BTRIM(:dealerCode), '') IS NOT NULL
+              AND UPPER(BTRIM(e.fallbackDealerCode)) = UPPER(BTRIM(:dealerCode)))
+            OR (NULLIF(regexp_replace(COALESCE(:dealerPhone, ''), '\\D', '', 'g'), '') IS NOT NULL
+              AND RIGHT(regexp_replace(COALESCE(e.fallbackDealerPhone, ''), '\\D', '', 'g'), 10)
+                = RIGHT(regexp_replace(COALESCE(:dealerPhone, ''), '\\D', '', 'g'), 10))
+          )
+        ))`,
+        { dealerId, dealerCode: dealer.dealerCode ?? '', dealerPhone: dealer.phone ?? '' },
+      );
+    }
+
+    const electricians = await electricianQuery.getMany();
+    const electricianIds = electricians.map((electrician) => electrician.id);
+    if (electricianIds.length === 0) {
+      return {
+        data: [],
+        summary: { electricianCount: 0, totalPoints: 0, totalScans: 0, totalRedeemedPoints: 0 },
+      };
+    }
 
     const [scanResults, redemptionResults] = await Promise.all([
       this.scanRepository
@@ -1199,6 +1251,7 @@ export class ElectricianService {
         .addSelect('COUNT(*)', 'periodScans')
         .addSelect('COALESCE(SUM(scan.points), 0)', 'periodPoints')
         .where('scan.role = :role', { role: 'electrician' })
+        .andWhere('scan.userId IN (:...electricianIds)', { electricianIds })
         .andWhere('scan.scannedAt >= :from', { from: fromDate })
         .andWhere('scan.scannedAt <= :to', { to: toDate })
         .groupBy('scan.userId')
@@ -1207,7 +1260,9 @@ export class ElectricianService {
         .createQueryBuilder('wallet')
         .select('wallet.userId', 'userId')
         .addSelect('COUNT(*)', 'periodRedemptions')
+        .addSelect('COALESCE(SUM(ABS(wallet.amount)), 0)', 'redeemedPoints')
         .where('wallet.userRole = :role', { role: 'electrician' })
+        .andWhere('wallet.userId IN (:...electricianIds)', { electricianIds })
         .andWhere('wallet.type = :type', { type: 'debit' })
         .andWhere('wallet.source = :source', { source: 'redemption' })
         .andWhere('wallet.createdAt >= :from', { from: fromDate })
@@ -1218,17 +1273,11 @@ export class ElectricianService {
 
     const scanMap = new Map(scanResults.map(r => [r.userId, r]));
     const redemptionMap = new Map(redemptionResults.map(r => [r.userId, r]));
-    const allUserIds = new Set([...scanMap.keys(), ...redemptionMap.keys()]);
-
-    if (!allTime && sortBy !== 'wallet' && allUserIds.size === 0) return [];
-
-    const electricians = await this.electricianRepository
-      .createQueryBuilder('e')
-      .where(allTime || sortBy === 'wallet' ? '1=1' : 'e.id IN (:...ids)', { ids: [...allUserIds] })
-      .andWhere('e.status = :status', { status: 'active' })
-      .getMany();
-    const actualScanCounts = await this.getScanActivity(electricians.map((electrician) => electrician.id));
-    const actualRedemptionCounts = await this.getRedemptionCounts(electricians.map((electrician) => electrician.id));
+    const [actualScanCounts, actualRedemptionCounts, totalRedeemedPoints] = await Promise.all([
+      this.getScanActivity(electricianIds),
+      this.getRedemptionCounts(electricianIds),
+      this.getRedeemedPointTotals(electricianIds),
+    ]);
 
     const result = electricians.map(e => {
       const s = scanMap.get(e.id);
@@ -1244,21 +1293,44 @@ export class ElectricianService {
         walletBalance: e.walletBalance,
         totalPoints: e.totalPoints,
         totalScans: actualScanCounts.get(e.id)?.totalScans ?? 0,
+        activityStatus: getElectricianActivityStatus({
+          accountStatus: e.status,
+          firstAppLoginAt: e.firstAppLoginAt,
+          scanDaysLast30Days: actualScanCounts.get(e.id)?.scanDaysLast30Days ?? 0,
+          scanDaysLast60Days: actualScanCounts.get(e.id)?.scanDaysLast60Days ?? 0,
+        }),
         totalRedemptions: actualRedemptionCounts.get(e.id) ?? 0,
         periodPoints: s ? Number(s.periodPoints) : 0,
         periodScans: s ? Number(s.periodScans) : 0,
         periodRedemptions: r ? Number(r.periodRedemptions) : 0,
+        redeemedPoints: r ? Number(r.redeemedPoints) : 0,
+        totalRedeemedPoints: totalRedeemedPoints.get(e.id) ?? 0,
       };
     });
 
     result.sort((a, b) => {
       if (sortBy === 'wallet') return Number(b.walletBalance) - Number(a.walletBalance);
       if (sortBy === 'scans') return b.periodScans - a.periodScans;
+      if (sortBy === 'redeemedPoints') return b.redeemedPoints - a.redeemedPoints;
       if (sortBy === 'redemptions') return b.periodRedemptions - a.periodRedemptions;
       return b.periodPoints - a.periodPoints;
     });
 
-    return result.slice(0, limit);
+    const summary = {
+      electricianCount: electricians.length,
+      totalPoints: electricians.reduce((sum, electrician) => sum + Number(electrician.totalPoints ?? 0), 0),
+      totalScans: electricians.reduce(
+        (sum, electrician) => sum + Number(actualScanCounts.get(electrician.id)?.totalScans ?? 0),
+        0,
+      ),
+      totalRedeemedPoints: electricians.reduce(
+        (sum, electrician) => sum + Number(totalRedeemedPoints.get(electrician.id) ?? 0),
+        0,
+      ),
+    };
+
+    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(limit, 100)) : 10;
+    return { data: result.slice(0, safeLimit), summary };
   }
 
   async getTierCounts() {

@@ -49,6 +49,8 @@ describe('ElectricianService app-install date filtering', () => {
     ]) {
       queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder);
     }
+    queryBuilder.clone = jest.fn().mockReturnValue(queryBuilder);
+    queryBuilder.getRawOne = jest.fn().mockResolvedValue({ total: 0, installed: 0, notInstalled: 0, inactive: 0 });
     queryBuilder.getManyAndCount = jest.fn().mockResolvedValue([[], 0]);
 
     const service = new ElectricianService(
@@ -93,6 +95,8 @@ describe('ElectricianService scan-activity filtering', () => {
     ]) {
       queryBuilder[method] = jest.fn().mockReturnValue(queryBuilder);
     }
+    queryBuilder.clone = jest.fn().mockReturnValue(queryBuilder);
+    queryBuilder.getRawOne = jest.fn().mockResolvedValue({ total: 0, installed: 0, notInstalled: 0, inactive: 0 });
     queryBuilder.getManyAndCount = jest.fn().mockResolvedValue([[], 0]);
 
     const service = new ElectricianService(
@@ -109,7 +113,7 @@ describe('ElectricianService scan-activity filtering', () => {
     return { service, queryBuilder };
   };
 
-  it('filters proactive electricians by scans in the last seven days', async () => {
+  it('filters proactive electricians by distinct scan days in the last 30 days', async () => {
     const { service, queryBuilder } = createService();
 
     await service.findAll(
@@ -121,10 +125,11 @@ describe('ElectricianService scan-activity filtering', () => {
     );
 
     const activityFilter = queryBuilder.andWhere.mock.calls.find(
-      ([condition]) => typeof condition === 'string' && condition.includes("interval '7 days'"),
+      ([condition]) => typeof condition === 'string' && condition.includes('COUNT(DISTINCT'),
     );
     expect(activityFilter?.[0]).toContain('electrician.status NOT IN');
     expect(activityFilter?.[0]).toContain('EXISTS');
+    expect(activityFilter?.[0]).toContain('> 15');
     expect(activityFilter?.[1]).toEqual(expect.objectContaining({ activityRole: 'electrician' }));
   });
 

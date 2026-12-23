@@ -24,7 +24,6 @@ import { CrossRolePhoneModule } from '../../common/services/cross-role-phone.mod
       imports: [ConfigModule],
       useFactory: async (configService: ConfigService) => ({
         secret: configService.get('JWT_SECRET'),
-        signOptions: { expiresIn: configService.get('JWT_EXPIRES_IN') || '7d' },
       }),
       inject: [ConfigService],
     }),

@@ -57,6 +57,26 @@ describe('Customer OTP and Google profile regressions', () => {
     const refreshed = await c.service.refreshToken(token);
     expect(c.jwt.verify(refreshed.accessToken).phone).toBe('9812345678');
   });
+  it('upgrades a valid legacy token to a revocable session without a time limit', async () => {
+    const c = customerContext();
+    const legacy = c.jwt.sign({ sub: 'customer-audit', role: 'user', tokenVersion: 0 }, { expiresIn: '30d' });
+    const tokens = await c.service.refreshToken(legacy);
+    expect(c.jwt.verify(tokens.accessToken).exp).toEqual(expect.any(Number));
+    expect(c.jwt.verify(tokens.refreshToken)).toMatchObject({ purpose: 'mobile-refresh', tokenVersion: 0 });
+    expect(c.jwt.verify(tokens.refreshToken).exp).toBeUndefined();
+    await c.repository.update('customer-audit', { tokenVersion: 1 });
+    await expect(c.service.refreshToken(tokens.refreshToken)).rejects.toThrow('Invalid refresh token');
+  });
+
+  it('preserves transient storage failures instead of rejecting the session', async () => {
+    const c = customerContext();
+    const token = c.jwt.sign({ sub: 'customer-audit', role: 'user', tokenVersion: 0 });
+    const outage = new Error('Database temporarily unavailable');
+    c.repository.findOne.mockRejectedValueOnce(outage);
+    await expect(c.service.refreshToken(token)).rejects.toBe(outage);
+    await expect(c.service.refreshToken(token)).resolves.toHaveProperty('accessToken');
+  });
+
   it('rejects a revoked Google refresh session', async () => {
     const c = customerContext();
     const token = c.jwt.sign({ sub: 'customer-audit', phone: '9000000000', role: 'user', tokenVersion: 0 });

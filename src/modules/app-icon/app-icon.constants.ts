@@ -2,6 +2,20 @@ export const BUNDLED_APP_ICON_KEYS = [
   'default',
   'diwali',
   'republic-day',
+  'independence-day',
+  'holi',
+  'dussehra',
+  'navratri',
+  'eid',
+  'christmas',
+  'gurpurab',
+  'raksha-bandhan',
+  'janmashtami',
+  'ganesh-chaturthi',
+  'pongal',
+  'onam',
+  'baisakhi',
+  'new-year',
 ] as const;
 
 export type BundledAppIconKey = (typeof BUNDLED_APP_ICON_KEYS)[number];

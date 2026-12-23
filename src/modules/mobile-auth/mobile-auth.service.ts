@@ -206,6 +206,18 @@ export class MobileAuthService {
     return appEnv ? appEnv === 'production' : nodeEnv === 'production';
   }
 
+  private async sendOtpChallenge(key: string, phone: string, otp: string, recipientName?: string | null) {
+    const challenge = { otp, expiresAt: Date.now() + OTP_TTL_MS, failedAttempts: 0 };
+    otpStore.set(key, challenge);
+    try {
+      await this.sendOtpSms(phone, otp, recipientName);
+    } catch (error) {
+      // A failed older send must not erase a newer resend or a completed verification.
+      if (otpStore.get(key) === challenge) otpStore.delete(key);
+      throw error;
+    }
+  }
+
   private async sendOtpSms(phone: string, otp: string, recipientName?: string | null) {
     if (!this.shouldDeliverSms()) return;
 
@@ -253,22 +265,22 @@ export class MobileAuthService {
     }
   }
 
-  private async generateTokens(payload: { sub: string; phone: string; role: string }) {
-    let tokenVersion = 0;
-    try {
-      const userRepo = this.getRepositoryByRole(payload.role);
-      const user: any = await userRepo.findOne({ where: { id: payload.sub } });
-      if (user && typeof user.tokenVersion === 'number') tokenVersion = user.tokenVersion;
-    } catch {}
+  private async generateTokens(payload: { sub: string; phone: string; role: string }, tokenVersion?: number) {
+    if (tokenVersion === undefined) {
+      const user = await this.getRepositoryByRole(payload.role).findOne({ where: { id: payload.sub } });
+      if (!user) throw new UnauthorizedException();
+      tokenVersion = user.tokenVersion ?? 0;
+    }
 
     const tokenPayload = { ...payload, tokenVersion };
-    const accessToken = this.jwtService.sign(tokenPayload);
-    const refreshToken = this.jwtService.sign(tokenPayload, {
-      secret: this.configService.get('JWT_REFRESH_SECRET'),
-      expiresIn:
-        this.configService.get('JWT_REFRESH_EXPIRES_IN') || '30d',
-    });
-    return { accessToken, refreshToken };
+    return {
+      accessToken: this.jwtService.sign(tokenPayload, {
+        expiresIn: this.configService.get('JWT_EXPIRES_IN') || '7d',
+      }),
+      refreshToken: this.jwtService.sign({ ...tokenPayload, purpose: 'mobile-refresh' }, {
+        secret: this.configService.get('JWT_REFRESH_SECRET'),
+      }),
+    };
   }
 
   private async hashPassword(password?: string) {
@@ -470,7 +482,7 @@ export class MobileAuthService {
   }
 
   /** Find user entity by phone + role */
-  private async findUserByPhone(phone: string, role: MobileUserRole): Promise<any> {
+  private async findUserByPhone(phone: string, role: MobileUserRole, otpOnly = false): Promise<any> {
     const normalizedPhone = this.normalizePhone(phone);
     if (!normalizedPhone) return null;
 
@@ -492,7 +504,11 @@ export class MobileAuthService {
         { normalizedPhone },
     );
 
-    if (role === 'electrician') {
+    if (otpOnly) {
+      query.select([`${alias}.id`, `${alias}.name`, `${alias}.phone`, `${alias}.status`]);
+      if (role === 'user') query.addSelect([`${alias}.googleSubject`, `${alias}.phoneVerified`]);
+    }
+    if (!otpOnly && role === 'electrician') {
       query.leftJoinAndMapOne(
         `${alias}.dealer`,
         Dealer,
@@ -503,6 +519,7 @@ export class MobileAuthService {
 
     const user = await query.getOne();
     if (role === 'user' && (user as AppUser | null)?.googleSubject && !(user as AppUser).phoneVerified) return null;
+    if (otpOnly) return user;
     if (role === 'dealer') {
       return this.hydrateDealerElectricianCount(user as Dealer | null);
     }
@@ -618,8 +635,10 @@ export class MobileAuthService {
   async sendOtp(dto: MobileLoginDto) {
     const { role } = dto;
     const phone = this.normalizePhone(dto.phone);
-    await this.crossRolePhoneService.assertLoginRole(phone, role);
-    const user = await this.findUserByPhone(phone, role);
+    const [, user] = await Promise.all([
+      this.crossRolePhoneService.assertLoginRole(phone, role),
+      this.findUserByPhone(phone, role, true),
+    ]);
 
     if (!user) {
       const existingRegistration = await this.crossRolePhoneService.findPrimaryRegistrationByPhone(phone);
@@ -642,12 +661,7 @@ export class MobileAuthService {
 
     const otp = this.generateOtp();
     const key = this.buildLoginOtpKey(phone, role);
-    await this.sendOtpSms(phone, otp, (user as any).name);
-    otpStore.set(key, {
-      otp,
-      expiresAt: Date.now() + OTP_TTL_MS,
-      failedAttempts: 0,
-    });
+    await this.sendOtpChallenge(key, phone, otp, (user as any).name);
 
     return {
       success: true,
@@ -659,8 +673,10 @@ export class MobileAuthService {
   async sendPasswordResetOtp(dto: MobileLoginDto) {
     const { role } = dto;
     const phone = this.normalizePhone(dto.phone);
-    await this.crossRolePhoneService.assertLoginRole(phone, role);
-    const user = await this.findUserByPhone(phone, role);
+    const [, user] = await Promise.all([
+      this.crossRolePhoneService.assertLoginRole(phone, role),
+      this.findUserByPhone(phone, role, true),
+    ]);
 
     if (!user) {
       const existingRegistration = await this.crossRolePhoneService.findPrimaryRegistrationByPhone(phone);
@@ -682,12 +698,7 @@ export class MobileAuthService {
     }
 
     const otp = this.generateOtp();
-    await this.sendOtpSms(phone, otp, (user as any).name);
-    otpStore.set(this.buildPasswordResetOtpKey(phone, role), {
-      otp,
-      expiresAt: Date.now() + OTP_TTL_MS,
-      failedAttempts: 0,
-    });
+    await this.sendOtpChallenge(this.buildPasswordResetOtpKey(phone, role), phone, otp, (user as any).name);
 
     return {
       success: true,
@@ -719,12 +730,7 @@ export class MobileAuthService {
 
     const otp = this.generateOtp();
     const key = this.buildSignupOtpKey(phone, role);
-    await this.sendOtpSms(phone, otp, 'SRV');
-    otpStore.set(key, {
-      otp,
-      expiresAt: Date.now() + OTP_TTL_MS,
-      failedAttempts: 0,
-    });
+    await this.sendOtpChallenge(key, phone, otp, 'SRV');
 
     return {
       success: true,
@@ -782,7 +788,7 @@ export class MobileAuthService {
     await this.crossRolePhoneService.assertPhoneAvailableForRole(data.phone, 'dealer');
 
     const stateCode = data.state?.substring(0, 2).toUpperCase() ?? 'XX';
-    const dealerCode = `DLR${stateCode}${Date.now().toString().slice(-6)}`;
+    const dealerCode = `DLR${stateCode}${randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
 
     const passwordHash = await this.hashPassword(data.password);
 
@@ -988,7 +994,7 @@ export class MobileAuthService {
     await this.crossRolePhoneService.assertPhoneAvailableForRole(data.phone, 'user');
 
     const stateCode = data.state?.substring(0, 2).toUpperCase() ?? 'XX';
-    const userCode = `USR${stateCode}${Date.now().toString().slice(-6)}`;
+    const userCode = `USR${stateCode}${randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
 
     const passwordHash = await this.hashPassword(data.password);
 
@@ -1039,7 +1045,7 @@ export class MobileAuthService {
 
     if (!user) {
       const stateCode = 'GO';
-      const userCode = `USR${stateCode}${Date.now().toString().slice(-6)}`;
+      const userCode = `USR${stateCode}${randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
       const phone = this.buildGoogleCustomerPhone(googleUser.sub, googleUser.email);
       const existingPhone = await this.appUserRepository.findOne({ where: { phone } });
       user = this.appUserRepository.create({
@@ -1082,7 +1088,7 @@ export class MobileAuthService {
     await this.crossRolePhoneService.assertPhoneAvailableForRole(data.phone, 'counterboy');
 
     const stateCode = data.state?.substring(0, 2).toUpperCase() ?? 'XX';
-    const counterboyCode = `CBY${stateCode}${Date.now().toString().slice(-6)}`;
+    const counterboyCode = `CBY${stateCode}${randomUUID().replace(/-/g, '').slice(0, 16).toUpperCase()}`;
 
     const passwordHash = await this.hashPassword(data.password);
 
@@ -1196,28 +1202,35 @@ export class MobileAuthService {
   // ── Token Refresh ──────────────────────────────────────────────────────────
 
   async refreshToken(token: string) {
+    const invalid = () => new UnauthorizedException({
+      code: 'MOBILE_SESSION_INVALID',
+      message: 'Invalid refresh token',
+    });
+    let payload: { sub: string; role: string; tokenVersion?: number; purpose?: string };
     try {
-      const payload = this.jwtService.verify(token, {
+      payload = this.jwtService.verify(token, {
         secret: this.configService.get('JWT_REFRESH_SECRET'),
+        algorithms: ['HS256'],
       });
-
-      // A verified profile edit can change the phone after this token was issued.
-      // Google accounts may also have no verified phone yet; the signed subject is stable.
-      const user: any = await this.getRepositoryByRole(payload.role).findOne({ where: { id: payload.sub } });
-      if (
-        !user ||
-        user.id !== payload.sub ||
-        user.status === UserStatus.SUSPENDED ||
-        (user.tokenVersion ?? 0) !== (payload.tokenVersion ?? 0)
-      ) {
-        throw new UnauthorizedException('Session expired');
-      }
-
-      const tokens = await this.generateTokens({ sub: user.id, phone: user.phone, role: payload.role });
-      return { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken };
     } catch {
-      throw new UnauthorizedException('Invalid refresh token');
+      throw invalid();
     }
+
+    const role = payload.role;
+    if (!payload.sub || !['electrician', 'dealer', 'user', 'counterboy'].includes(role) ||
+        (payload.purpose !== undefined && payload.purpose !== 'mobile-refresh')) {
+      throw invalid();
+    }
+
+    // Database failures must propagate as server errors so clients can retry.
+    const user = await this.getRepositoryByRole(role).findOne({ where: { id: payload.sub } });
+    if (!user || user.status === UserStatus.SUSPENDED ||
+        (user.tokenVersion ?? 0) !== (payload.tokenVersion ?? 0)) {
+      throw invalid();
+    }
+
+    // Use the version we validated. A concurrent logout must invalidate both tokens.
+    return this.generateTokens({ sub: user.id, phone: user.phone, role }, user.tokenVersion ?? 0);
   }
 
   async logout(userId: string, role: MobileUserRole) {

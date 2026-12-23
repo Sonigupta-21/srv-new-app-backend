@@ -156,10 +156,10 @@ export class ProductOrderService {
     if (role && role !== 'all') {
       qb.andWhere('o.userRole = :role', { role });
     }
-    if (search) {
+    if (search?.trim()) {
       qb.andWhere(
-        '(o.userName ILIKE :search OR o.userPhone ILIKE :search OR o.productName ILIKE :search OR o.id ILIKE :search)',
-        { search: `%${search}%` },
+        '(o.userName ILIKE :search OR o.userPhone ILIKE :search OR o.productName ILIKE :search OR CAST(o.id AS text) ILIKE :search)',
+        { search: `%${search.trim()}%` },
       );
     }
 

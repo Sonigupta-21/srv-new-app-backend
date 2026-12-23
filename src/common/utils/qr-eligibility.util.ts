@@ -8,21 +8,11 @@ type QrEligibilityRecord = {
   } | null;
 };
 
-function isSystemRewardProduct(product: NonNullable<QrEligibilityRecord['product']>): boolean {
-  const sku = String(product.sku ?? '').trim().toUpperCase();
-  const name = String(product.name ?? '').trim().toLowerCase();
-  return (
-    ['SRV-WELCOME', 'SRV-ADJUST', 'ADJUST-POINTS'].includes(sku) ||
-    name.includes('welcome to srv') ||
-    name.includes('adjust point')
-  );
-}
-
+/**
+ * Applies to every issued product QR, including legacy products and codes created
+ * after migration (without legacyId). Catalogue visibility never revokes a QR.
+ * Only the QR's own active flag controls revocation; reuse is checked by the scan transaction.
+ */
 export function isQrRedeemable(qr?: QrEligibilityRecord | null): boolean {
-  if (!qr?.isActive || !qr.product) return false;
-  return Boolean(
-    qr.product.isActive ||
-    isSystemRewardProduct(qr.product) ||
-    qr.legacyId !== null && qr.legacyId !== undefined
-  );
+  return Boolean(qr?.isActive && qr.product);
 }

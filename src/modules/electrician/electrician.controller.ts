@@ -56,6 +56,7 @@ export class ElectricianController {
     @Query('dateField') dateField?: 'joined' | 'installed',
     @Query('activityStatus') activityStatus?: ElectricianActivityStatus,
     @Query('includeMedia') includeMedia?: string,
+    @Query('kycReview') kycReview?: string,
   ) {
     return this.electricianService.findAll(
       parseInt(page), parseInt(limit),
@@ -63,7 +64,7 @@ export class ElectricianController {
       bankLinked === 'true' ? true : bankLinked === 'false' ? false : undefined,
       appInstalled === 'true' ? true : appInstalled === 'false' ? false : undefined,
       welcomeBonus === 'true' ? true : undefined,
-      dateFrom, dateTo, kycStatus, dateField, activityStatus, includeMedia === 'true',
+      dateFrom, dateTo, kycStatus, dateField, activityStatus, includeMedia === 'true', kycReview === 'true',
     );
   }
 
@@ -106,15 +107,16 @@ export class ElectricianController {
   }
 
   @Get('top')
-  @ApiOperation({ summary: 'Get top electricians by points/scans within a date range' })
+  @ApiOperation({ summary: 'Rank electricians by scan points, scans, redeemed points, or current wallet balance' })
   getTop(
     @Query('from') from: string,
     @Query('to') to: string,
     @Query('sortBy') sortBy = 'points',
     @Query('limit') limit = '10',
     @Query('dealerId') dealerId?: string,
+    @Query('includeSummary') includeSummary?: string,
   ) {
-    return this.electricianService.getTop(from, to, sortBy, parseInt(limit), dealerId);
+    return this.electricianService.getTop(from, to, sortBy, parseInt(limit), dealerId, includeSummary === 'true');
   }
 
   @Post('kyc/approve-all')

@@ -38,6 +38,11 @@ describe('Redemption status correction', () => {
     expect(service.creditDealerCommission).not.toHaveBeenCalled();
     expect(service.sendRedemptionNotification).not.toHaveBeenCalled();
   });
+  it('does not credit dealer commission when approving an electrician redemption', async () => {
+    const { service } = setup(RedemptionStatus.PENDING);
+    await service.updateStatus('request', RedemptionStatus.APPROVED, 'admin');
+    expect(service.creditDealerCommission).not.toHaveBeenCalled();
+  });
   it.each([RedemptionStatus.PENDING, RedemptionStatus.REJECTED])('allows approved to %s', async next => {
     const { service, repository } = setup(RedemptionStatus.APPROVED);
     await service.updateStatus('request', next, 'admin', 'Correction');

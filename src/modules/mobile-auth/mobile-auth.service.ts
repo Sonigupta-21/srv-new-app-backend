@@ -1,3 +1,4 @@
+import { hasNewKycDocument, kycDocumentFields } from '../../common/utils/kyc-submission.util';
 import {
   Injectable,
   UnauthorizedException,
@@ -1277,7 +1278,7 @@ export class MobileAuthService {
   async updateProfile(userId: string, role: string, data: any) {
     const commonFields = ['name', 'email', 'city', 'state', 'district', 'pincode', 'address',
       'upiId', 'upiQrCodeImage', 'bankAccount', 'ifsc', 'bankName', 'accountHolderName', 'bankLinked',
-      'aadharFrontImage', 'panDocument', 'gstDocument'];
+      ...kycDocumentFields];
 
     const updateData: any = {};
     let phoneProofKey: string | undefined;
@@ -1313,7 +1314,7 @@ export class MobileAuthService {
     }
 
     // If any KYC document is being submitted, set kycStatus to pending
-    const kycDocFields = ['aadharFrontImage', 'panDocument', 'gstDocument'];
+    const kycDocFields = kycDocumentFields;
     const hasKycDoc = kycDocFields.some(k => data[k] !== undefined);
     if (hasKycDoc) {
       // Move to pending for any status except already pending
@@ -1323,7 +1324,11 @@ export class MobileAuthService {
       const documentsChanged = kycDocFields.some(k =>
         data[k] !== undefined && (data[k] || null) !== ((currentUser as any)[k] || null),
       );
-      const resubmitting = currentKycStatus !== 'verified' && kycDocFields.some(k => Boolean(data[k]));
+      const resubmitting = ['rejected', 'not_submitted'].includes(currentKycStatus) && kycDocFields.some(k => Boolean(data[k]));
+      if (role === 'electrician' || role === 'dealer' || role === 'user') {
+        if (hasNewKycDocument(updateData, currentUser)) updateData.kycSubmittedAt = new Date();
+        else if ((documentsChanged || resubmitting) && currentKycStatus !== 'pending') updateData.kycSubmittedAt = null;
+      }
       if ((documentsChanged || resubmitting) && currentKycStatus !== 'pending') {
         updateData.kycStatus = 'pending';
         updateData.kycRejectionReason = null;

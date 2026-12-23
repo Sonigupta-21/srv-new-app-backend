@@ -103,6 +103,9 @@ export class AppUser {
   })
   kycStatus: KYCStatus;
 
+  @Column({ type: 'timestamptz', nullable: true })
+  kycSubmittedAt: Date | null;
+
   @Column({ nullable: true })
   aadharNumber: string;
 

@@ -11,9 +11,10 @@ import { Scan } from '../../database/entities/scan.entity';
 import { ProductCartItem } from '../../database/entities/product-cart-item.entity';
 import { ProductOrder } from '../../database/entities/product-order.entity';
 import { AppActivityEvent, AppActivityEventType } from '../../database/entities/app-activity-event.entity';
-import { UserStatus, MemberTier, UserRole } from '../../common/enums';
+import { UserStatus, MemberTier, UserRole, KYCStatus } from '../../common/enums';
 import { TierService } from '../../common/services/tier.service';
 import { CrossRolePhoneService } from '../../common/services/cross-role-phone.service';
+import { applyKycSubmission, filterKycReview } from '../../common/utils/kyc-submission.util';
 import { hasRecordedAppInstall } from '../../common/utils/app-install.util';
 import { electricianKycStatus } from '../../common/utils/electrician-kyc.util';
 
@@ -369,6 +370,7 @@ export class DealerService {
 
     // New dealer starts with 0 electricians → Silver tier
     const data: any = { ...createDealerDto };
+    applyKycSubmission(data);
     data.electricianCount = 0;
     data.tier = MemberTier.SILVER;
     data.kycStatus = electricianKycStatus(data);
@@ -392,6 +394,7 @@ export class DealerService {
     dateTo?: string,
     dateField?: 'joined' | 'installed',
     includeMedia: boolean = false,
+    kycReview = false,
   ) {
     const skip = (page - 1) * limit;
     const queryBuilder = this.dealerRepository
@@ -408,18 +411,20 @@ export class DealerService {
         'dealer.appInstalled', 'dealer.firstAppLoginAt', 'dealer.joinedDate', 'dealer.updatedAt',
       ]);
 
-    if (includeMedia) {
+    if (kycReview) filterKycReview(queryBuilder);
+
+    if (includeMedia || kycReview) {
       queryBuilder.addSelect([
         'dealer.profileImage', 'dealer.upiQrCodeImage', 'dealer.aadharNumber', 'dealer.panNumber',
         'dealer.aadharFrontImage', 'dealer.panDocument', 'dealer.gstDocument',
-        'dealer.kycRejectionReason',
+        'dealer.kycRejectionReason', 'dealer.kycSubmittedAt',
       ]);
     }
 
-    if (search) {
+    if (search?.trim()) {
       queryBuilder.andWhere(
         '(dealer.name ILIKE :search OR dealer.phone ILIKE :search OR dealer.town ILIKE :search OR dealer.dealerCode ILIKE :search OR dealer.contactPerson ILIKE :search)',
-        { search: `%${search}%` }
+        { search: `%${search.trim()}%` }
       );
     }
 
@@ -487,7 +492,7 @@ export class DealerService {
       );
     }
 
-    queryBuilder.orderBy(filteredDateColumn, 'DESC').addOrderBy('dealer.id', 'ASC').skip(skip).take(limit);
+    queryBuilder.orderBy(kycReview ? 'dealer.kycSubmittedAt' : filteredDateColumn, 'DESC').addOrderBy('dealer.id', 'ASC').skip(skip).take(limit);
 
     const [data, total] = await queryBuilder.getManyAndCount();
     const actualCounts = await this.getActualElectricianCounts(data.map((dealer) => dealer.id));
@@ -540,7 +545,7 @@ export class DealerService {
   async approveAllKyc() {
     const result = await this.dealerRepository.createQueryBuilder()
       .update()
-      .set({ kycStatus: 'verified' as any, kycRejectionReason: null })
+      .set({ kycStatus: KYCStatus.VERIFIED, kycRejectionReason: null, kycSubmittedAt: null })
       .where('"kycStatus" = :status', { status: 'pending' })
       .andWhere(`(
         NULLIF(BTRIM(COALESCE("aadharFrontImage", '')), '') IS NOT NULL
@@ -570,6 +575,7 @@ export class DealerService {
       ...safeData
     } = updateDealerDto as any;
 
+    applyKycSubmission(safeData, dealer);
     if (passwordHash) {
       safeData.passwordHash = passwordHash;
       await this.dealerRepository.update(id, safeData);
@@ -1157,7 +1163,8 @@ export class DealerService {
           if (!data.dealerCode) {
             data.dealerCode = `DLR${String(Date.now()).slice(-6)}${Math.floor(Math.random() * 900 + 100)}`;
           }
-          data.electricianCount = 0;
+          applyKycSubmission(data);
+    data.electricianCount = 0;
           data.tier = MemberTier.SILVER;
           await saveOrRetry(data);
           created++;

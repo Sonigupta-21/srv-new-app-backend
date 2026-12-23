@@ -112,8 +112,9 @@ export class ElectricianController {
     @Query('to') to: string,
     @Query('sortBy') sortBy = 'points',
     @Query('limit') limit = '10',
+    @Query('dealerId') dealerId?: string,
   ) {
-    return this.electricianService.getTop(from, to, sortBy, parseInt(limit));
+    return this.electricianService.getTop(from, to, sortBy, parseInt(limit), dealerId);
   }
 
   @Post('kyc/approve-all')

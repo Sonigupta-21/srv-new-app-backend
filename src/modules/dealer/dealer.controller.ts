@@ -48,6 +48,7 @@ export class DealerController {
     @Query('district') district?: string,
     @Query('bankLinked') bankLinked?: string,
     @Query('appInstalled') appInstalled?: string,
+    @Query('activityStatus') activityStatus?: 'proactive' | 'active' | 'inactive',
     @Query('dateFrom') dateFrom?: string,
     @Query('dateTo') dateTo?: string,
     @Query('dateField') dateField?: 'joined' | 'installed',
@@ -59,7 +60,7 @@ export class DealerController {
       search, status, tier, state, city, district,
       bankLinked === 'true' ? true : bankLinked === 'false' ? false : undefined,
       appInstalled === 'true' ? true : appInstalled === 'false' ? false : undefined,
-      dateFrom, dateTo, dateField, includeMedia === 'true', kycReview === 'true',
+      dateFrom, dateTo, dateField, includeMedia === 'true', kycReview === 'true', activityStatus,
     );
   }
 

@@ -56,12 +56,21 @@ lerna-debug.log*
 *.tmp
 *.temp
 .cache
+/.codex-temp/
+/.npm-cache/
+/node-compile-cache/
+.jest-cache/
+/.eslintcache
+/ci-check.txt
+/*.traineddata
 
 # PM2
 .pm2
 
 # Docker
 docker-compose.override.yml
+/docker-compose.backup.yml
+/docker-compose.yml.backup
 
 # TypeScript
 *.tsbuildinfo
@@ -70,6 +79,7 @@ docker-compose.override.yml
 /tmp
 /out-tsc
 
-#database push
+# Ignore local SQL dumps and keep the checked-in database scripts.
 *.sql
 !ops/migration/*.sql
+!scripts/repair-runtime-schema.sql

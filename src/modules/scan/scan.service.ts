@@ -30,7 +30,7 @@ export class ScanService {
     if (role) queryBuilder.andWhere('scan.role = :role', { role });
     if (mode) queryBuilder.andWhere('scan.mode = :mode', { mode });
     this.applySearchFilter(queryBuilder, search);
-    if (dateFrom && dateTo) queryBuilder.andWhere('scan.scannedAt BETWEEN :dateFrom AND :dateTo', { dateFrom: new Date(dateFrom), dateTo: new Date(dateTo) });
+    this.applyDateFilter(queryBuilder, dateFrom, dateTo);
 
     queryBuilder.orderBy('scan.scannedAt', 'DESC').skip(skip).take(limit);
     const [data, total] = await queryBuilder.getManyAndCount();
@@ -51,13 +51,14 @@ export class ScanService {
       if (productId) qb.andWhere('scan.productId = :productId', { productId });
       if (role) qb.andWhere('scan.role = :role', { role });
       this.applySearchFilter(qb, search);
-      if (dateFrom && dateTo) qb.andWhere('scan.scannedAt BETWEEN :dateFrom AND :dateTo', { dateFrom: new Date(dateFrom), dateTo: new Date(dateTo) });
+      if (mode) qb.andWhere('scan.mode = :mode', { mode });
+      this.applyDateFilter(qb, dateFrom, dateTo);
       return qb;
     };
 
     // Total points across all filtered records
     const pointsResult = await baseQb().select('SUM(scan.points)', 'total').getRawOne();
-    const totalPoints = parseInt(pointsResult?.total || '0');
+    const totalPoints = Number(pointsResult?.total || '0');
 
     // Mode counts across all filtered records (excluding mode filter so we always get both)
     const modeQb = this.scanRepository.createQueryBuilder('scan');
@@ -65,7 +66,7 @@ export class ScanService {
     if (productId) modeQb.andWhere('scan.productId = :productId', { productId });
     if (role) modeQb.andWhere('scan.role = :role', { role });
     this.applySearchFilter(modeQb, search);
-    if (dateFrom && dateTo) modeQb.andWhere('scan.scannedAt BETWEEN :dateFrom AND :dateTo', { dateFrom: new Date(dateFrom), dateTo: new Date(dateTo) });
+    this.applyDateFilter(modeQb, dateFrom, dateTo);
     const modeCounts = await modeQb
       .select('scan.mode', 'mode')
       .addSelect('COUNT(*)', 'count')
@@ -138,6 +139,11 @@ export class ScanService {
    * the linked role table as well so the admin can reliably find an
    * electrician by phone number, electrician code, or full UUID.
    */
+  private applyDateFilter(query: SelectQueryBuilder<Scan>, dateFrom?: string, dateTo?: string) {
+    if (dateFrom) query.andWhere("scan.scannedAt >= CAST(:dateFrom AS date)::timestamp AT TIME ZONE 'Asia/Kolkata'", { dateFrom });
+    if (dateTo) query.andWhere("scan.scannedAt < (CAST(:dateTo AS date) + interval '1 day') AT TIME ZONE 'Asia/Kolkata'", { dateTo });
+  }
+
   private applySearchFilter(queryBuilder: SelectQueryBuilder<Scan>, search?: string) {
     if (!search?.trim()) return;
 

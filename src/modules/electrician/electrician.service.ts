@@ -19,7 +19,17 @@ import {
   getElectricianActivityStatus,
 } from '../../common/utils/electrician-activity.util';
 import { electricianKycStatus } from '../../common/utils/electrician-kyc.util';
+import { dealerAssociationSql } from '../../common/utils/dealer-association.util';
+import { applyKycSubmission, filterKycReview } from '../../common/utils/kyc-submission.util';
 import { hasRecordedAppInstall } from '../../common/utils/app-install.util';
+
+function parseLeaderboardDate(value: string): Date {
+  const date = new Date(`${value}T00:00:00Z`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(date.getTime()) || date.toISOString().slice(0, 10) !== value) {
+    throw new BadRequestException('Dates must be valid calendar dates in YYYY-MM-DD format');
+  }
+  return new Date(`${value}T00:00:00+05:30`);
+}
 
 @Injectable()
 export class ElectricianService {
@@ -80,22 +90,64 @@ export class ElectricianService {
        WHERE role = $1 AND "userId" = ANY($2::text[]) GROUP BY "userId"`,
       [UserRole.ELECTRICIAN, ids],
     );
-    return new Map(rows.map((row: any) => [row.userId, Number(row.count)]));
+    return new Map(rows.map((row: { userId: string; count: number }) => [row.userId, Number(row.count)]));
   }
 
-  private async getRedeemedPointTotals(ids: string[]): Promise<Map<string, number>> {
-    if (!ids.length) return new Map();
-    const rows = await this.walletRepository
-      .createQueryBuilder('wallet')
-      .select('wallet.userId', 'userId')
-      .addSelect('COALESCE(SUM(ABS(wallet.amount)), 0)', 'totalRedeemedPoints')
-      .where('wallet.userRole = :role', { role: UserRole.ELECTRICIAN })
-      .andWhere('wallet.type = :type', { type: 'debit' })
-      .andWhere('wallet.source = :source', { source: 'redemption' })
-      .andWhere('wallet.userId IN (:...ids)', { ids })
-      .groupBy('wallet.userId')
-      .getRawMany();
-    return new Map(rows.map((row: any) => [row.userId, Number(row.totalRedeemedPoints ?? 0)]));
+  private async getRedeemedActivity(ids?: string[], period?: { from: Date; to: Date }): Promise<Map<string, { count: number; points: number }>> {
+    if (ids?.length === 0) return new Map();
+    const rows = await this.electricianRepository.query(
+      `WITH gift_requests AS (
+         SELECT id, "userId", giftproductid, points, status, "requestedAt", "processedAt"
+         FROM redemptions
+         WHERE role = 'electrician' AND type = 'gift'
+           AND ($1::text[] IS NULL OR "userId" = ANY($1))
+       ), matched_gift_orders AS (
+         SELECT g.*, linked.id AS "linkedId", linked.status AS "linkedStatus",
+                linked.points AS "linkedPoints", linked."processedAt" AS "linkedProcessedAt"
+         FROM gift_orders g
+         LEFT JOIN LATERAL (
+           SELECT r.id, r.status, r.points, r."processedAt"
+           FROM gift_requests r
+           WHERE r."userId" = g."userId" AND (
+             r.id = g."redemptionId" OR (
+               g."redemptionId" IS NULL AND r.points = g."pointsUsed"
+               AND (r.giftproductid IS NULL OR r.giftproductid = g."giftProductId")
+               AND r."requestedAt" > g."orderedAt" - interval '5 minutes'
+               AND r."requestedAt" < g."orderedAt" + interval '5 minutes'
+               AND NOT EXISTS (SELECT 1 FROM gift_orders explicit WHERE explicit."redemptionId" = r.id)
+             )
+           )
+           ORDER BY ABS(EXTRACT(EPOCH FROM (r."requestedAt" - g."orderedAt"))), r.id
+           LIMIT 1
+         ) linked ON true
+         WHERE g.role = 'electrician' AND ($1::text[] IS NULL OR g."userId" = ANY($1))
+       ), redeemed_activity AS (
+         SELECT "userId", points, COALESCE("processedAt", "requestedAt") AS "redeemedAt"
+         FROM redemptions
+         WHERE role = 'electrician' AND type = 'bank_transfer'
+           AND status IN ('approved', 'completed') AND ($1::text[] IS NULL OR "userId" = ANY($1))
+         UNION ALL
+         SELECT "userId", COALESCE(NULLIF("pointsUsed", 0), "linkedPoints", 0),
+                COALESCE("processedAt", "linkedProcessedAt", "dispatchedAt", "deliveredAt", "orderedAt")
+         FROM matched_gift_orders
+         WHERE status IN ('approved', 'shipped', 'delivered')
+           AND "linkedStatus" IS DISTINCT FROM 'rejected'
+         UNION ALL
+         SELECT r."userId", r.points, COALESCE(r."processedAt", r."requestedAt")
+         FROM gift_requests r
+         WHERE r.status IN ('approved', 'processing', 'completed')
+           AND NOT EXISTS (SELECT 1 FROM matched_gift_orders g WHERE g."linkedId" = r.id)
+       )
+       SELECT "userId", COUNT(*)::int AS count, SUM(points) AS points
+       FROM redeemed_activity
+       WHERE points > 0 AND ($2::timestamptz IS NULL OR "redeemedAt" >= $2)
+         AND ($3::timestamptz IS NULL OR "redeemedAt" < $3)
+       GROUP BY "userId"`,
+      [ids ?? null, period?.from ?? null, period?.to ?? null],
+    );
+    return new Map(rows.map((row: { userId: string; count: number; points: string }) => [
+      row.userId, { count: Number(row.count), points: Number(row.points) },
+    ]));
   }
 
   private async getScanActivity(
@@ -287,6 +339,7 @@ export class ElectricianService {
     if (data.kycStatus === KYCStatus.REJECTED && !data.kycRejectionReason?.trim()) {
       data.kycRejectionReason = 'Rejected by admin';
     }
+    applyKycSubmission(data);
     data.kycStatus = electricianKycStatus(data);
     await this.normalizeIndependentPointFields(data);
     if (data.totalPoints === undefined) {
@@ -347,6 +400,7 @@ export class ElectricianService {
     dateField?: 'joined' | 'installed',
     activityStatus?: ElectricianActivityStatus,
     includeMedia: boolean = false,
+    kycReview = false,
   ) {
     const skip = (page - 1) * limit;
     const queryBuilder = this.electricianRepository
@@ -366,18 +420,20 @@ export class ElectricianService {
       .leftJoin('electrician.dealer', 'dealer')
       .addSelect(['dealer.id', 'dealer.name', 'dealer.phone', 'dealer.dealerCode']);
 
-    if (includeMedia) {
+    if (kycReview) filterKycReview(queryBuilder);
+
+    if (includeMedia || kycReview) {
       queryBuilder.addSelect([
         'electrician.profileImage', 'electrician.upiQrCodeImage', 'electrician.aadharNumber',
         'electrician.panNumber', 'electrician.aadharFrontImage', 'electrician.panDocument',
-        'electrician.gstDocument', 'electrician.kycRejectionReason',
+        'electrician.gstDocument', 'electrician.kycRejectionReason', 'electrician.kycSubmittedAt',
       ]);
     }
 
-    if (search) {
+    if (search?.trim()) {
       queryBuilder.andWhere(
         '(electrician.name ILIKE :search OR electrician.phone ILIKE :search OR electrician.city ILIKE :search OR electrician.electricianCode ILIKE :search OR dealer.name ILIKE :search OR dealer.phone ILIKE :search OR dealer.dealerCode ILIKE :search OR electrician.fallbackDealerName ILIKE :search OR electrician.fallbackDealerPhone ILIKE :search OR electrician.fallbackDealerCode ILIKE :search)',
-        { search: `%${search}%` }
+        { search: `%${search.trim()}%` }
       );
     }
 
@@ -421,7 +477,7 @@ export class ElectricianService {
     }
 
     if (dealerId) {
-      queryBuilder.andWhere('electrician.dealerId = :dealerId', { dealerId });
+      queryBuilder.andWhere(`EXISTS (SELECT 1 FROM dealers association_dealer WHERE association_dealer.id = :dealerId AND ${dealerAssociationSql('electrician', 'association_dealer')})`, { dealerId });
     }
 
     if (subCategory) {
@@ -492,19 +548,21 @@ export class ElectricianService {
     if (appInstalled === false) queryBuilder.andWhere('(electrician.appInstalled = false AND electrician.firstAppLoginAt IS NULL)');
 
     queryBuilder
-      .orderBy(filteredDateColumn, 'DESC')
+      .orderBy(kycReview ? 'electrician.kycSubmittedAt' : filteredDateColumn, 'DESC')
       .addOrderBy('electrician.id', 'ASC')
       .skip(skip)
       .take(limit);
 
     const [rawData, total] = await queryBuilder.getManyAndCount();
 
-    const [scanActivity, redemptionCounts] = await Promise.all([
-      this.getScanActivity(rawData.map(e => e.id)), this.getRedemptionCounts(rawData.map(e => e.id)),
+    const ids = rawData.map(e => e.id);
+    const [scanActivity, redemptionCounts, redeemedActivity] = await Promise.all([
+      this.getScanActivity(ids), this.getRedemptionCounts(ids), this.getRedeemedActivity(ids),
     ]);
     const data = rawData.map(e => this.withScanActivity({
       ...e,
       totalRedemptions: redemptionCounts.get(e.id) ?? 0,
+      totalRedeemedPoints: redeemedActivity.get(e.id)?.points ?? 0,
       dealerName: (e as any).dealer?.name ?? e.fallbackDealerName ?? 'SRV Dealer',
       dealerPhone: (e as any).dealer?.phone ?? e.fallbackDealerPhone ?? null,
       dealerCode: (e as any).dealer?.dealerCode ?? e.fallbackDealerCode ?? null,
@@ -529,15 +587,14 @@ export class ElectricianService {
       throw new NotFoundException('Electrician not found');
     }
 
-    const [scanActivity, redemptionCounts, redeemedPointTotals] = await Promise.all([
-      this.getScanActivity([electrician.id]),
-      this.getRedemptionCounts([electrician.id]),
-      this.getRedeemedPointTotals([electrician.id]),
+    const ids = [electrician.id];
+    const [scanActivity, redemptionCounts, redeemedActivity] = await Promise.all([
+      this.getScanActivity(ids), this.getRedemptionCounts(ids), this.getRedeemedActivity(ids),
     ]);
     return this.withScanActivity({
       ...electrician,
       totalRedemptions: redemptionCounts.get(electrician.id) ?? 0,
-      totalRedeemedPoints: redeemedPointTotals.get(electrician.id) ?? 0,
+      totalRedeemedPoints: redeemedActivity.get(electrician.id)?.points ?? 0,
       dealerName: (electrician as any).dealer?.name ?? electrician.fallbackDealerName ?? 'SRV Dealer',
       dealerPhone: (electrician as any).dealer?.phone ?? electrician.fallbackDealerPhone ?? null,
       dealerCode: (electrician as any).dealer?.dealerCode ?? electrician.fallbackDealerCode ?? null,
@@ -547,7 +604,7 @@ export class ElectricianService {
   async approveAllKyc() {
     const result = await this.electricianRepository.createQueryBuilder()
       .update()
-      .set({ kycStatus: 'verified' as any, kycRejectionReason: null })
+      .set({ kycStatus: KYCStatus.VERIFIED, kycRejectionReason: null, kycSubmittedAt: null })
       .where('"kycStatus" = :status', { status: 'pending' })
       .andWhere(`(
         NULLIF(BTRIM(COALESCE("aadharFrontImage", '')), '') IS NOT NULL
@@ -571,6 +628,7 @@ export class ElectricianService {
 
     const passwordHash = await this.hashPassword(updateElectricianDto.password);
     const data: any = { ...updateElectricianDto };
+    applyKycSubmission(data, electrician);
     delete data.password;
     // Admin point edits must keep the spendable wallet in sync with the
     // displayed reward total. Total points is the source of truth when both
@@ -1196,7 +1254,15 @@ export class ElectricianService {
     return { categories: rows.map(r => r.subCategory).filter(Boolean) };
   }
 
-  async getTop(from: string, to: string, sortBy: string = 'points', limit: number | undefined = 10, dealerId?: string, minPoints?: number) {
+  async getTop(
+    from: string,
+    to: string,
+    sortBy: string = 'points',
+    limit: number | undefined = 10,
+    dealerId?: string,
+    minPoints?: number,
+    includeSummary = false,
+  ) {
     const now = new Date();
     const fallbackFrom = new Date(now);
     fallbackFrom.setDate(fallbackFrom.getDate() - 30);
@@ -1227,74 +1293,50 @@ export class ElectricianService {
       throw new BadRequestException('minPoints must be zero or greater');
     }
 
-    const electricianQuery = this.electricianRepository
-      .createQueryBuilder('e')
-      .where('1=1');
-
-    if (dealerId) {
-      const dealer = await this.dealerRepository.findOne({ where: { id: dealerId } });
-      if (!dealer) throw new NotFoundException('Dealer not found');
-      electricianQuery.andWhere(
-        `(e.dealerId = :dealerId OR (
-          e.dealerId IS NULL AND (
-            (NULLIF(BTRIM(:dealerCode), '') IS NOT NULL
-              AND UPPER(BTRIM(e.fallbackDealerCode)) = UPPER(BTRIM(:dealerCode)))
-            OR (NULLIF(regexp_replace(COALESCE(:dealerPhone, ''), '\\D', '', 'g'), '') IS NOT NULL
-              AND RIGHT(regexp_replace(COALESCE(e.fallbackDealerPhone, ''), '\\D', '', 'g'), 10)
-                = RIGHT(regexp_replace(COALESCE(:dealerPhone, ''), '\\D', '', 'g'), 10))
-          )
-        ))`,
-        { dealerId, dealerCode: dealer.dealerCode ?? '', dealerPhone: dealer.phone ?? '' },
-      );
-    }
-
-    const electricians = await electricianQuery.getMany();
-    const electricianIds = electricians.map((electrician) => electrician.id);
-    if (electricianIds.length === 0) {
-      return {
-        data: [],
-        summary: { electricianCount: 0, totalPoints: 0, totalScans: 0, totalRedeemedPoints: 0 },
-      };
-    }
-
-    const [scanResults, redemptionResults] = await Promise.all([
+    const [scanResults, redeemedActivity] = await Promise.all([
       this.scanRepository
         .createQueryBuilder('scan')
         .select('scan.userId', 'userId')
         .addSelect('COUNT(*)', 'periodScans')
         .addSelect('COALESCE(SUM(scan.points), 0)', 'periodPoints')
         .where('scan.role = :role', { role: 'electrician' })
-        .andWhere('scan.userId IN (:...electricianIds)', { electricianIds })
         .andWhere('scan.scannedAt >= :from', { from: fromDate })
-        .andWhere('scan.scannedAt <= :to', { to: toDate })
+        .andWhere('scan.scannedAt < :to', { to: toDate })
         .groupBy('scan.userId')
         .getRawMany(),
-      this.walletRepository
-        .createQueryBuilder('wallet')
-        .select('wallet.userId', 'userId')
-        .addSelect('COUNT(*)', 'periodRedemptions')
-        .addSelect('COALESCE(SUM(ABS(wallet.amount)), 0)', 'redeemedPoints')
-        .where('wallet.userRole = :role', { role: 'electrician' })
-        .andWhere('wallet.userId IN (:...electricianIds)', { electricianIds })
-        .andWhere('wallet.type = :type', { type: 'debit' })
-        .andWhere('wallet.source = :source', { source: 'redemption' })
-        .andWhere('wallet.createdAt >= :from', { from: fromDate })
-        .andWhere('wallet.createdAt <= :to', { to: toDate })
-        .groupBy('wallet.userId')
-        .getRawMany(),
+      this.getRedeemedActivity(undefined, { from: fromDate, to: toDate }),
     ]);
 
     const scanMap = new Map(scanResults.map(r => [r.userId, r]));
-    const redemptionMap = new Map(redemptionResults.map(r => [r.userId, r]));
-    const [actualScanCounts, actualRedemptionCounts, totalRedeemedPoints] = await Promise.all([
-      this.getScanActivity(electricianIds),
-      this.getRedemptionCounts(electricianIds),
-      this.getRedeemedPointTotals(electricianIds),
+    const byRedemption = sortBy === 'redemptions' || sortBy === 'redeemedPoints';
+    const activityIds = [...(byRedemption ? redeemedActivity.keys() : scanMap.keys())];
+    const includeAll = sortBy === 'wallet' || (allTime && !byRedemption);
+
+    const scope = this.electricianRepository.createQueryBuilder('e').where('1=1');
+    if (dealerId) {
+      scope.andWhere(
+        `EXISTS (SELECT 1 FROM dealers association_dealer WHERE association_dealer.id = :dealerId AND ${dealerAssociationSql('e', 'association_dealer')})`,
+        { dealerId },
+      );
+    }
+    const leaderboardQuery = scope.clone().andWhere('e.status = :status', { status: UserStatus.ACTIVE });
+    if (!includeAll && activityIds.length) leaderboardQuery.andWhere('e.id IN (:...ids)', { ids: activityIds });
+
+    const [electricians, summaryElectricians] = await Promise.all([
+      includeAll || activityIds.length ? leaderboardQuery.getMany() : Promise.resolve([]),
+      includeSummary ? scope.select(['e.id', 'e.totalPoints']).getMany() : Promise.resolve([]),
+    ]);
+    const ids = electricians.map(electrician => electrician.id);
+    const totalsIds = includeSummary ? summaryElectricians.map(electrician => electrician.id) : ids;
+    const [actualScanCounts, actualRedemptionCounts, lifetimeRedeemed] = await Promise.all([
+      this.getScanActivity(totalsIds),
+      this.getRedemptionCounts(ids),
+      this.getRedeemedActivity(totalsIds),
     ]);
 
     const result = electricians.map(e => {
       const s = scanMap.get(e.id);
-      const r = redemptionMap.get(e.id);
+      const r = redeemedActivity.get(e.id);
       return {
         id: e.id,
         name: e.name,
@@ -1306,6 +1348,8 @@ export class ElectricianService {
         walletBalance: e.walletBalance,
         totalPoints: e.totalPoints,
         totalScans: actualScanCounts.get(e.id)?.totalScans ?? 0,
+        totalRedemptions: actualRedemptionCounts.get(e.id) ?? 0,
+        totalRedeemedPoints: lifetimeRedeemed.get(e.id)?.points ?? 0,
         activityStatus: getElectricianActivityStatus({
           accountStatus: e.status,
           appInstalled: Boolean((e as any).appInstalled),
@@ -1314,7 +1358,6 @@ export class ElectricianService {
           scanDaysLast60Days: actualScanCounts.get(e.id)?.scanDaysLast60Days ?? 0,
           scanWeeksLast28Days: actualScanCounts.get(e.id)?.scanWeeksLast28Days ?? 0,
         }),
-        totalRedemptions: actualRedemptionCounts.get(e.id) ?? 0,
         periodPoints: s ? Number(s.periodPoints) : 0,
         periodScans: s ? Number(s.periodScans) : 0,
         periodRedemptions: r ? Number(r.periodRedemptions) : 0,
@@ -1348,6 +1391,7 @@ export class ElectricianService {
       totalRedeemedPoints: summaryRows.reduce((sum, electrician) => sum + Number(allTime ? electrician.totalRedeemedPoints : electrician.periodRedeemedPoints ?? 0), 0),
     };
 
+    if (!includeSummary) return data;
     return { data, summary };
   }
 

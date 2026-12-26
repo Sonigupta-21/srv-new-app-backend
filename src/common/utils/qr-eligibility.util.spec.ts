@@ -9,12 +9,12 @@ describe('isQrRedeemable', () => {
     })).toBe(true);
   });
 
-  it('does not allow a new QR after its product is archived', () => {
+  it('allows an issued QR after its product is hidden from the catalogue', () => {
     expect(isQrRedeemable({
       isActive: true,
       legacyId: null,
       product: { isActive: false },
-    })).toBe(false);
+    })).toBe(true);
   });
 
   it.each([
@@ -26,6 +26,11 @@ describe('isQrRedeemable', () => {
       legacyId: null,
       product: { ...product, isActive: false },
     })).toBe(true);
+  });
+
+  it('rejects a missing QR or missing product', () => {
+    expect(isQrRedeemable(null)).toBe(false);
+    expect(isQrRedeemable({ isActive: true, product: null })).toBe(false);
   });
 
   it('does not allow an inactive QR', () => {

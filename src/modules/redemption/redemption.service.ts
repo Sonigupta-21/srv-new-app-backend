@@ -395,14 +395,6 @@ export class RedemptionService {
       changed = true;
       await this.syncWalletForStatusChange(redemption, nextStatus, reason, manager);
 
-      if (
-        redemption.status !== RedemptionStatus.APPROVED &&
-        nextStatus === RedemptionStatus.APPROVED &&
-        redemption.role === UserRole.ELECTRICIAN
-      ) {
-        await this.creditDealerCommission(redemption, manager);
-      }
-
       await manager.getRepository(Redemption).update(id, {
         status: nextStatus,
         rejectionReason: nextStatus === RedemptionStatus.REJECTED ? reason : null,
@@ -422,58 +414,6 @@ export class RedemptionService {
 
   async reject(id: string, rejectionReason: string, adminId: string) {
     return this.updateStatus(id, RedemptionStatus.REJECTED, adminId, rejectionReason);
-  }
-
-  private async creditDealerCommission(redemption: Redemption, manager: EntityManager) {
-    const electrician = await manager.getRepository(Electrician).findOne({
-      where: { id: redemption.userId },
-    });
-    if (!electrician || !electrician.dealerId) return;
-
-    const dealer = await manager.getRepository(Dealer)
-      .createQueryBuilder('dealer')
-      .setLock('pessimistic_write')
-      .where('dealer.id = :dealerId', { dealerId: electrician.dealerId })
-      .getOne();
-    if (!dealer) return;
-
-    const alreadyCredited = await manager.getRepository(Wallet).findOne({ where: {
-      referenceId: redemption.id, source: TransactionSource.COMMISSION, type: TransactionType.CREDIT,
-    } });
-    if (alreadyCredited) return;
-    const setting = await manager.getRepository(Settings).findOne({ where: { key: 'dealerCommissionRate' } });
-    const rate = numericSetting({ dealerCommissionRate: setting?.value }, 'dealerCommissionRate', 5);
-    const commission = Math.round(Number(redemption.points) * rate) / 100;
-    if (commission <= 0) return;
-
-    const balanceBefore = Number(dealer.walletBalance ?? 0);
-    const balanceAfter = balanceBefore + commission;
-
-    await manager.getRepository(Dealer).update(electrician.dealerId, {
-      walletBalance: balanceAfter,
-    });
-
-    await manager.getRepository(Dealer).increment(
-      { id: electrician.dealerId },
-      'bonusPoints',
-      commission,
-    );
-
-    await manager.getRepository(Wallet).save(
-      manager.getRepository(Wallet).create({
-        id: crypto.randomUUID(),
-        userId: electrician.dealerId,
-        userRole: UserRole.DEALER,
-        type: TransactionType.CREDIT,
-        source: TransactionSource.COMMISSION,
-        amount: commission,
-        balanceBefore,
-        balanceAfter,
-        description: `${rate}% commission on electrician withdrawal - ${electrician.name}`,
-        referenceId: redemption.id,
-        referenceType: 'redemption',
-      }),
-    );
   }
 
   private async sendRedemptionNotification(redemption: Redemption, status: RedemptionStatus) {

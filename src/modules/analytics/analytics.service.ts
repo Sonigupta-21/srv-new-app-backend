@@ -1,3 +1,4 @@
+import { filterKycReview } from '../../common/utils/kyc-submission.util';
 import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Between } from 'typeorm';
@@ -76,6 +77,9 @@ export class AnalyticsService {
       bankLinkedDealers,
       bankLinkedCustomers,
       bankLinkedCounterboys,
+      pendingElectricianUploads,
+      pendingDealerUploads,
+      pendingCustomerUploads,
     ] = await Promise.all([
       this.electricianRepository.count(),
       this.dealerRepository.count(),
@@ -133,6 +137,9 @@ export class AnalyticsService {
       this.dealerRepository.count({ where: { bankLinked: true } }),
       this.appUserRepository.count({ where: { bankLinked: true } }),
       this.counterBoyRepository.count({ where: { bankLinked: true } }),
+      this.getPendingKycUploads(this.electricianRepository),
+      this.getPendingKycUploads(this.dealerRepository),
+      this.getPendingKycUploads(this.appUserRepository),
     ]);
 
     const growthRate = totalScansYesterday > 0 
@@ -173,8 +180,9 @@ export class AnalyticsService {
         pendingProductOrders,
         actionableProductOrders,
         openEnquiries,
-        pendingElectricianKyc: electricianKyc.pending,
-        pendingDealerKyc: dealerKyc.pending,
+        pendingElectricianKyc: pendingElectricianUploads,
+        pendingDealerKyc: pendingDealerUploads,
+        pendingCustomerKyc: pendingCustomerUploads,
         pendingDealerApprovals,
         bankLinkedElectricians,
         bankLinkedDealers,
@@ -182,6 +190,10 @@ export class AnalyticsService {
         bankLinkedCounterboys,
       },
     };
+  }
+
+  private getPendingKycUploads<T extends Electrician | Dealer | AppUser>(repository: Repository<T>) {
+    return filterKycReview(repository.createQueryBuilder('account')).getCount();
   }
 
   private async getKycCounts<T extends { kycStatus: KYCStatus }>(repository: Repository<T>) {

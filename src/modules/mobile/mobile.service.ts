@@ -6,6 +6,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { dealerAssociationSql } from '../../common/utils/dealer-association.util';
 import { hasReachedDailyScanLimit, pointSettings } from '../../common/utils/app-settings.util';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, DataSource, EntityManager } from 'typeorm';
@@ -214,7 +215,7 @@ export class MobileService {
         select.push('user.bonusPoints', 'user.dealerCode');
         break;
       case UserRole.ELECTRICIAN:
-        select.push('user.totalPoints', 'user.dealerId', 'user.electricianCode');
+        select.push('user.totalPoints', 'user.dealerId', 'user.electricianCode', 'user.fallbackDealerCode', 'user.fallbackDealerPhone');
         break;
       case UserRole.USER:
         select.push('user.totalPoints', 'user.userCode');
@@ -391,11 +392,11 @@ export class MobileService {
     const exactQuery = manager
       .getRepository(QrCode)
       .createQueryBuilder('qr')
-      .innerJoinAndSelect('qr.product', 'product')
+      .leftJoinAndSelect('qr.product', 'product')
       .where('qr.code IN (:...qrCodes)', { qrCodes: qrCandidates });
 
     if (lock) {
-      exactQuery.setLock('pessimistic_write');
+      exactQuery.setLock('pessimistic_write', undefined, ['qr']);
     }
 
     const exactMatch = await exactQuery.getOne();
@@ -419,9 +420,9 @@ export class MobileService {
       const legacyIdQuery = manager
         .getRepository(QrCode)
         .createQueryBuilder('qr')
-        .innerJoinAndSelect('qr.product', 'product')
+        .leftJoinAndSelect('qr.product', 'product')
         .where('qr."legacyId" IN (:...legacyIds)', { legacyIds: numericCandidates });
-      if (lock) legacyIdQuery.setLock('pessimistic_write');
+      if (lock) legacyIdQuery.setLock('pessimistic_write', undefined, ['qr']);
       const legacyIdMatch = await legacyIdQuery.getOne();
       if (legacyIdMatch) return legacyIdMatch;
     }
@@ -430,10 +431,10 @@ export class MobileService {
     const normalizedQuery = manager
       .getRepository(QrCode)
       .createQueryBuilder('qr')
-      .innerJoinAndSelect('qr.product', 'product')
+      .leftJoinAndSelect('qr.product', 'product')
       .where('LOWER(qr.code) IN (:...normalizedQrCodes)', { normalizedQrCodes: normalizedCandidates });
 
-    if (lock) normalizedQuery.setLock('pessimistic_write');
+    if (lock) normalizedQuery.setLock('pessimistic_write', undefined, ['qr']);
     return normalizedQuery.getOne();
   }
 
@@ -1452,7 +1453,7 @@ export class MobileService {
     return this.dataSource.transaction(async (manager) => {
       const qr = await this.findQrForScan(manager, qrCandidates, true);
 
-      if (!qr || !qr.product) {
+      if (!qr) {
         throw new NotFoundException(
           'Oops! This QR code does not belong to SRV Electricals. Please scan a valid QR code',
         );
@@ -1465,10 +1466,11 @@ export class MobileService {
         await this.throwQrAlreadyRedeemed(qr, existingScan, manager);
       }
 
+      if (!qr.product) {
+        throw new BadRequestException({ code: 'QR_PRODUCT_UNAVAILABLE', message: 'This SRV QR needs a product mapping correction. Please contact SRV support with the QR code.' });
+      }
       if (!isQrRedeemable(qr)) {
-        throw new NotFoundException(
-          'Oops! This QR code does not belong to SRV Electricals. Please scan a valid QR code',
-        );
+        throw new BadRequestException({ code: 'QR_DISABLED', message: 'This SRV QR has been disabled. Please contact SRV support.' });
       }
 
       const batchRows = await manager.query(
@@ -1592,6 +1594,10 @@ export class MobileService {
         }),
       );
 
+      if (userRole === UserRole.ELECTRICIAN && (userRecord.dealerId || userRecord.fallbackDealerCode || userRecord.fallbackDealerPhone)) {
+        await this.creditDealerScanBonus(manager, userRecord, scan, points, settings.dealerBonusRate);
+      }
+
       return {
         success: true,
         msg: 'QR code scan successfully.',
@@ -1615,6 +1621,36 @@ export class MobileService {
     });
   }
 
+  private async creditDealerScanBonus(manager: EntityManager, electrician: any, scan: Scan, points: number, rate: number) {
+    const amount = Math.round(points * rate) / 100;
+    if (amount <= 0) return;
+    const repository = manager.getRepository(Dealer);
+    let dealer: Dealer | null;
+    if (electrician.dealerId) {
+      dealer = await repository.createQueryBuilder('dealer').setLock('pessimistic_write')
+        .where('dealer.id = :id', { id: electrician.dealerId }).getOne();
+      if (!dealer) throw new NotFoundException('Associated dealer not found');
+    } else {
+      const matches = await repository.createQueryBuilder('dealer')
+        .innerJoin(Electrician, 'electrician', `${dealerAssociationSql('electrician', 'dealer')} AND electrician.id = :electricianId`, { electricianId: electrician.id })
+        .setLock('pessimistic_write', undefined, ['dealer']).orderBy('dealer.id', 'ASC').take(2).getMany();
+      if (matches.length > 1) throw new BadRequestException('Dealer association needs correction. Please contact SRV support.');
+      dealer = matches[0] ?? null;
+      if (!dealer) return;
+    }
+    const ledger = manager.getRepository(Wallet);
+    if (await ledger.findOne({ where: { userId: dealer.id, userRole: UserRole.DEALER,
+      source: TransactionSource.COMMISSION, referenceType: 'scan', referenceId: scan.id } })) return;
+    // Commission belongs to the separate dealer bonus balance, not spendable scan points.
+    const balanceBefore = Number(dealer.bonusPoints ?? 0);
+    const balanceAfter = Math.round((balanceBefore + amount) * 100) / 100;
+    await repository.update(dealer.id, { bonusPoints: balanceAfter, bonusStatus: 'pending' });
+    await ledger.save(ledger.create({ userId: dealer.id, userRole: UserRole.DEALER,
+      type: TransactionType.CREDIT, source: TransactionSource.COMMISSION, amount,
+      balanceBefore, balanceAfter, description: `${rate}% bonus on electrician scan - ${electrician.name}`,
+      referenceId: scan.id, referenceType: 'scan' }));
+  }
+
   async previewQrCode(qrCode: string) {
     const qrCandidates = extractQrCodeCandidates(qrCode);
     if (!qrCandidates.length) {
@@ -1624,7 +1660,7 @@ export class MobileService {
     return this.dataSource.transaction(async (manager) => {
       const qr = await this.findQrForScan(manager, qrCandidates);
 
-      if (!qr || !qr.product) {
+      if (!qr) {
         throw new NotFoundException(
           'Oops! This QR code does not belong to SRV Electricals. Please scan a valid QR code',
         );
@@ -1638,10 +1674,11 @@ export class MobileService {
         await this.throwQrAlreadyRedeemed(qr, existingScan, manager);
       }
 
+      if (!qr.product) {
+        throw new BadRequestException({ code: 'QR_PRODUCT_UNAVAILABLE', message: 'This SRV QR needs a product mapping correction. Please contact SRV support with the QR code.' });
+      }
       if (!isQrRedeemable(qr)) {
-        throw new NotFoundException(
-          'Oops! This QR code does not belong to SRV Electricals. Please scan a valid QR code',
-        );
+        throw new BadRequestException({ code: 'QR_DISABLED', message: 'This SRV QR has been disabled. Please contact SRV support.' });
       }
 
       const batchRows = await manager.query(
@@ -2422,7 +2459,6 @@ export class MobileService {
     page: number = 1,
     limit: number = 50,
   ) {
-    const settings = await this.getAppSettings();
     const safePage = Number.isFinite(page) && page > 0 ? Math.floor(page) : 1;
     const safeLimit = Number.isFinite(limit) ? Math.min(Math.max(Math.floor(limit), 1), 100) : 50;
     const dealer = await this.dealerRepository.findOne({ where: { id: dealerId } });
@@ -2472,6 +2508,14 @@ export class MobileService {
         .getMany(),
     ]);
 
+    const scanIds = transactions.filter(transaction => transaction.source === TransactionSource.SCAN && transaction.referenceType === 'scan')
+      .map(transaction => transaction.referenceId).filter(Boolean);
+    const scanCommissions = scanIds.length ? await this.walletRepository.createQueryBuilder('wallet')
+      .where('wallet.userId = :dealerId', { dealerId })
+      .andWhere('wallet.userRole = :role', { role: UserRole.DEALER })
+      .andWhere('wallet.source = :source AND wallet.referenceType = :referenceType', { source: TransactionSource.COMMISSION, referenceType: 'scan' })
+      .andWhere('wallet.referenceId IN (:...scanIds)', { scanIds }).getMany() : [];
+    const scanBonusMap = new Map(scanCommissions.map(transaction => [transaction.referenceId, Number(transaction.amount)]));
     const withdrawalIds = withdrawals.map((withdrawal) => withdrawal.id);
     const commissionTransactions = withdrawalIds.length
       ? await this.walletRepository
@@ -2505,6 +2549,7 @@ export class MobileService {
           type: transaction.type,
           source: transaction.source,
           amount: Number(transaction.amount),
+          dealerScanBonus: transaction.referenceType === 'scan' ? scanBonusMap.get(transaction.referenceId) ?? null : null,
           balanceBefore: Number(transaction.balanceBefore),
           balanceAfter: Number(transaction.balanceAfter),
           description: transaction.description,
@@ -2519,7 +2564,6 @@ export class MobileService {
       },
       withdrawals: withdrawals.map((withdrawal) => {
         const commission = commissionByWithdrawal.get(withdrawal.id);
-        const expectedBonus = Math.round(Number(withdrawal.points ?? withdrawal.amount ?? 0) * settings.dealerCommissionRate) / 100;
         return {
           id: withdrawal.id,
           amount: Number(withdrawal.amount ?? withdrawal.points ?? 0),
@@ -2528,8 +2572,8 @@ export class MobileService {
           requestedAt: withdrawal.requestedAt,
           processedAt: withdrawal.processedAt,
           dealerBonus: {
-            amount: commission ? Number(commission.amount) : expectedBonus,
-            status: commission ? 'credited' : withdrawal.status === 'approved' ? 'not_credited' : 'pending_approval',
+            amount: commission ? Number(commission.amount) : 0,
+            status: commission ? 'credited' : 'scan_based',
             creditedAt: commission?.createdAt ?? null,
           },
         };

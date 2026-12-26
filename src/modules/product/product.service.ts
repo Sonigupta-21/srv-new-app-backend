@@ -43,10 +43,10 @@ export class ProductService {
     // Gift products are managed through the Gift Management module.
     queryBuilder.andWhere('product.category != :giftCat', { giftCat: 'gift' });
 
-    if (search) {
+    if (search?.trim()) {
       queryBuilder.andWhere(
         '(product.name ILIKE :search OR product.category ILIKE :search OR product.sku ILIKE :search)',
-        { search: `%${search}%` },
+        { search: `%${search.trim()}%` },
       );
     }
 

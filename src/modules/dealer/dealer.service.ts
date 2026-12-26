@@ -11,9 +11,10 @@ import { Scan } from '../../database/entities/scan.entity';
 import { ProductCartItem } from '../../database/entities/product-cart-item.entity';
 import { ProductOrder } from '../../database/entities/product-order.entity';
 import { AppActivityEvent, AppActivityEventType } from '../../database/entities/app-activity-event.entity';
-import { UserStatus, MemberTier, UserRole } from '../../common/enums';
+import { UserStatus, MemberTier, UserRole, KYCStatus } from '../../common/enums';
 import { TierService } from '../../common/services/tier.service';
 import { CrossRolePhoneService } from '../../common/services/cross-role-phone.service';
+import { applyKycSubmission, filterKycReview } from '../../common/utils/kyc-submission.util';
 import { hasRecordedAppInstall } from '../../common/utils/app-install.util';
 import { electricianKycStatus } from '../../common/utils/electrician-kyc.util';
 
@@ -45,8 +46,7 @@ export class DealerService {
     return bcrypt.hash(trimmed, salt);
   }
 
-  private getActivityStatus(dealer: Dealer): 'proactive' | 'active' | 'inactive' {
-    const electricianCount = Number(dealer.electricianCount ?? 0);
+  private getActivityStatus(electricianCount: number): 'proactive' | 'active' | 'inactive' {
     if (electricianCount > 20) return 'proactive';
     if (electricianCount > 0) return 'active';
     return 'inactive';
@@ -72,25 +72,37 @@ export class DealerService {
       hasPassword: Boolean(passwordHash),
       appInstalled: hasRecordedAppInstall((dealer as any).firstAppLoginAt, (dealer as any).appInstalled),
       firstAppLoginAt: (dealer as any).firstAppLoginAt ?? null,
-      activityStatus: this.getActivityStatus(dealer),
+      activityStatus: this.getActivityStatus(Number(dealer.electricianCount ?? 0)),
     };
   }
 
-  private async getActualElectricianCounts(dealerIds: string[]): Promise<Map<string, number>> {
-    if (!dealerIds.length) return new Map();
+  private async getActualElectricianCounts(dealerIds?: string[]): Promise<Map<string, number>> {
+    if (dealerIds?.length === 0) return new Map();
     const rows = await this.dealerRepository.query(
-      `SELECT d."id"::text AS "dealerId", COUNT(DISTINCT e."id")::int AS "electricianCount"
-       FROM "dealers" d
-       LEFT JOIN "electricians" e ON (
-         e."dealerId"::text = d."id"::text
-         OR (e."dealerId" IS NULL AND NULLIF(btrim(d."dealerCode"), '') IS NOT NULL
-             AND upper(btrim(e."fallbackDealerCode")) = upper(btrim(d."dealerCode")))
-         OR (e."dealerId" IS NULL AND RIGHT(regexp_replace(COALESCE(e."fallbackDealerPhone", ''), '\\D', '', 'g'), 10)
-             = RIGHT(regexp_replace(COALESCE(d."phone", ''), '\\D', '', 'g'), 10))
+      `WITH dealer_keys AS (
+         SELECT id,
+                NULLIF(upper(btrim("dealerCode")), '') AS code,
+                right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) AS phone
+         FROM dealers
+         WHERE $1::uuid[] IS NULL OR id = ANY($1::uuid[])
+       ), fallback_keys AS (
+         SELECT id,
+                upper(btrim("fallbackDealerCode")) AS code,
+                right(regexp_replace(COALESCE("fallbackDealerPhone", ''), '\\D', '', 'g'), 10) AS phone
+         FROM electricians
+         WHERE "dealerId" IS NULL
+       ), associations AS (
+         SELECT d.id AS "dealerId", e.id AS "electricianId"
+         FROM dealer_keys d JOIN electricians e ON e."dealerId" = d.id
+         UNION ALL
+         SELECT d.id, e.id FROM dealer_keys d JOIN fallback_keys e ON e.code = d.code
+         UNION ALL
+         SELECT d.id, e.id FROM dealer_keys d JOIN fallback_keys e ON e.phone = d.phone
        )
-       WHERE d."id"::text = ANY($1::text[])
-       GROUP BY d."id"`,
-      [dealerIds],
+       SELECT "dealerId", COUNT(DISTINCT "electricianId")::int AS "electricianCount"
+       FROM associations
+       GROUP BY "dealerId"`,
+      [dealerIds ?? null],
     );
     return new Map(rows.map((row: any) => [row.dealerId, Number(row.electricianCount ?? 0)]));
   }
@@ -354,6 +366,7 @@ export class DealerService {
 
     // New dealer starts with 0 electricians → Silver tier
     const data: any = { ...createDealerDto };
+    applyKycSubmission(data);
     data.electricianCount = 0;
     data.tier = MemberTier.SILVER;
     data.kycStatus = electricianKycStatus(data);
@@ -377,6 +390,7 @@ export class DealerService {
     dateTo?: string,
     dateField?: 'joined' | 'installed',
     includeMedia: boolean = false,
+    kycReview = false,
     activityStatus?: 'proactive' | 'active' | 'inactive',
   ) {
     const skip = (page - 1) * limit;
@@ -394,18 +408,20 @@ export class DealerService {
         'dealer.appInstalled', 'dealer.firstAppLoginAt', 'dealer.joinedDate', 'dealer.updatedAt',
       ]);
 
-    if (includeMedia) {
+    if (kycReview) filterKycReview(queryBuilder);
+
+    if (includeMedia || kycReview) {
       queryBuilder.addSelect([
         'dealer.profileImage', 'dealer.upiQrCodeImage', 'dealer.aadharNumber', 'dealer.panNumber',
         'dealer.aadharFrontImage', 'dealer.panDocument', 'dealer.gstDocument',
-        'dealer.kycRejectionReason',
+        'dealer.kycRejectionReason', 'dealer.kycSubmittedAt',
       ]);
     }
 
-    if (search) {
+    if (search?.trim()) {
       queryBuilder.andWhere(
         '(dealer.name ILIKE :search OR dealer.phone ILIKE :search OR dealer.town ILIKE :search OR dealer.dealerCode ILIKE :search OR dealer.contactPerson ILIKE :search)',
-        { search: `%${search}%` }
+        { search: `%${search.trim()}%` }
       );
     }
 
@@ -489,10 +505,23 @@ export class DealerService {
       );
     }
 
-    queryBuilder.orderBy(filteredDateColumn, 'DESC').addOrderBy('dealer.id', 'ASC').skip(skip).take(limit);
+    // Reuse the same association counts for filtering and serializing the page.
+    const activityCounts = activityStatus ? await this.getActualElectricianCounts() : undefined;
+    if (activityCounts) {
+      const includeMatches = activityStatus === 'proactive' || activityStatus === 'active';
+      const activityDealerIds = includeMatches
+        ? Array.from(activityCounts)
+            .filter(([, count]) => this.getActivityStatus(count) === activityStatus)
+            .map(([id]) => id)
+        : Array.from(activityCounts.keys());
+      const matchesActivity = 'dealer.id = ANY(CAST(:activityDealerIds AS uuid[]))';
+      queryBuilder.andWhere(includeMatches ? matchesActivity : `NOT (${matchesActivity})`, { activityDealerIds });
+    }
+
+    queryBuilder.orderBy(kycReview ? 'dealer.kycSubmittedAt' : filteredDateColumn, 'DESC').addOrderBy('dealer.id', 'ASC').skip(skip).take(limit);
 
     const [data, total] = await queryBuilder.getManyAndCount();
-    const actualCounts = await this.getActualElectricianCounts(data.map((dealer) => dealer.id));
+    const actualCounts = activityCounts ?? await this.getActualElectricianCounts(data.map((dealer) => dealer.id));
 
     return {
       data: data.map((dealer) => this.serialize({
@@ -542,7 +571,7 @@ export class DealerService {
   async approveAllKyc() {
     const result = await this.dealerRepository.createQueryBuilder()
       .update()
-      .set({ kycStatus: 'verified' as any, kycRejectionReason: null })
+      .set({ kycStatus: KYCStatus.VERIFIED, kycRejectionReason: null, kycSubmittedAt: null })
       .where('"kycStatus" = :status', { status: 'pending' })
       .andWhere(`(
         NULLIF(BTRIM(COALESCE("aadharFrontImage", '')), '') IS NOT NULL
@@ -572,6 +601,7 @@ export class DealerService {
       ...safeData
     } = updateDealerDto as any;
 
+    applyKycSubmission(safeData, dealer);
     if (passwordHash) {
       safeData.passwordHash = passwordHash;
       await this.dealerRepository.update(id, safeData);
@@ -1159,7 +1189,8 @@ export class DealerService {
           if (!data.dealerCode) {
             data.dealerCode = `DLR${String(Date.now()).slice(-6)}${Math.floor(Math.random() * 900 + 100)}`;
           }
-          data.electricianCount = 0;
+          applyKycSubmission(data);
+    data.electricianCount = 0;
           data.tier = MemberTier.SILVER;
           await saveOrRetry(data);
           created++;

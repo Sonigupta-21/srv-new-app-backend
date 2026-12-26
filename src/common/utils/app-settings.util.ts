@@ -3,7 +3,7 @@ import { BadRequestException } from '@nestjs/common';
 export const POINT_SETTING_DEFAULTS = {
   maxPointsPerDay: 500, minRedemptionPoints: 500, minTransferPoints: 100,
   pointsExpiry: 0, cashbackRate: 1, referrerBonus: 500, refereeBonus: 250,
-  dealerCommissionRate: 5,
+  dealerCommissionRate: 10,
 };
 
 export function numericSetting(map: Record<string, string>, key: string, fallback: number): number {

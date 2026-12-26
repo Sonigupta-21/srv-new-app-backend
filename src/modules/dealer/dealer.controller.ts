@@ -53,13 +53,14 @@ export class DealerController {
     @Query('dateTo') dateTo?: string,
     @Query('dateField') dateField?: 'joined' | 'installed',
     @Query('includeMedia') includeMedia?: string,
+    @Query('kycReview') kycReview?: string,
   ) {
     return this.dealerService.findAll(
       parseInt(page), parseInt(limit),
       search, status, tier, state, city, district,
       bankLinked === 'true' ? true : bankLinked === 'false' ? false : undefined,
       appInstalled === 'true' ? true : appInstalled === 'false' ? false : undefined,
-      dateFrom, dateTo, dateField, includeMedia === 'true', activityStatus,
+      dateFrom, dateTo, dateField, includeMedia === 'true', kycReview === 'true', activityStatus,
     );
   }
 

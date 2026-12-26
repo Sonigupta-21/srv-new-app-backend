@@ -41,9 +41,10 @@ export class AppUserController {
     @Query('city') city?: string,
     @Query('appInstalled') appInstalled?: string,
     @Query('includeMedia') includeMedia?: string,
+    @Query('kycReview') kycReview?: string,
   ) {
     const appInstalledFilter = appInstalled === undefined ? undefined : appInstalled === 'true';
-    return this.appUserService.findAll(+page, +limit, search, status, state, city, appInstalledFilter, includeMedia === 'true');
+    return this.appUserService.findAll(+page, +limit, search, status, state, city, appInstalledFilter, includeMedia === 'true', kycReview === 'true');
   }
 
   @Get('distinct-states')

@@ -1,3 +1,4 @@
+import { applyKycSubmission, filterKycReview } from '../../common/utils/kyc-submission.util';
 import { BadRequestException, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository, Like } from 'typeorm';
@@ -183,7 +184,7 @@ export class AppUserService {
     ).sort((a, b) => a.localeCompare(b));
   }
 
-  async findAll(page = 1, limit = 20, search?: string, status?: string, state?: string, city?: string, appInstalled?: boolean, includeMedia = false) {
+  async findAll(page = 1, limit = 20, search?: string, status?: string, state?: string, city?: string, appInstalled?: boolean, includeMedia = false, kycReview = false) {
     const skip = (page - 1) * limit;
     const where: any[] = [];
 
@@ -206,15 +207,15 @@ export class AppUserService {
         'u.language', 'u.darkMode', 'u.pushEnabled', 'u.lastActivityAt', 'u.appInstalled',
         'u.firstAppLoginAt', 'u.joinedDate', 'u.updatedAt',
       ]);
-    if (includeMedia) {
+    if (includeMedia || kycReview) {
       query.addSelect([
         'u.profileImage', 'u.upiQrCodeImage', 'u.aadharNumber', 'u.panNumber',
-        'u.aadharFrontImage', 'u.panDocument', 'u.gstDocument', 'u.kycRejectionReason',
+        'u.aadharFrontImage', 'u.panDocument', 'u.gstDocument', 'u.kycRejectionReason', 'u.kycSubmittedAt',
       ]);
     }
     if (search) {
       query.where(
-        'u.name ILIKE :s OR u.phone ILIKE :s OR u.userCode ILIKE :s OR u.email ILIKE :s',
+        '(u.name ILIKE :s OR u.phone ILIKE :s OR u.userCode ILIKE :s OR u.email ILIKE :s)',
         { s: `%${search}%` },
       );
     }
@@ -233,8 +234,11 @@ export class AppUserService {
       query.andWhere('(u.appInstalled = false AND u.firstAppLoginAt IS NULL)');
     }
 
+    if (kycReview) filterKycReview(query);
+
     const [data, total] = await query
-      .orderBy('u.joinedDate', 'DESC')
+      .orderBy(kycReview ? 'u.kycSubmittedAt' : 'u.joinedDate', 'DESC')
+      .addOrderBy('u.id', 'ASC')
       .skip(skip)
       .take(limit)
       .getManyAndCount();
@@ -267,6 +271,8 @@ export class AppUserService {
     const payload = { ...data } as Partial<AppUser> & { password?: string };
     const requestedCode = this.normalizeRequestedCode(payload.userCode);
     delete payload.password;
+    delete payload.kycSubmittedAt;
+    applyKycSubmission(payload, existing);
     // The admin points editor submits totalPoints; mirror it to the wallet so
     // gift redemption and the app display the same available balance.
     if (payload.totalPoints !== undefined) {

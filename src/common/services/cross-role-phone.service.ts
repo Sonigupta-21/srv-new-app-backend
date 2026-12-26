@@ -57,14 +57,21 @@ export class CrossRolePhoneService {
     const normalizedPhone = this.normalizePhone(phone);
     if (!normalizedPhone) return [];
 
-    const [dealers, electricians, users, counterboys] = await Promise.all([
-      this.findMatchesInRepository(this.dealerRepository, 'dealer', phone, normalizedPhone, 'dealer'),
-      this.findMatchesInRepository(this.electricianRepository, 'electrician', phone, normalizedPhone, 'electrician'),
-      this.findMatchesInRepository(this.appUserRepository, 'user', phone, normalizedPhone, 'user'),
-      this.findMatchesInRepository(this.counterboyRepository, 'counterboy', phone, normalizedPhone, 'counterboy'),
-    ]);
-
-    return [...dealers, ...electricians, ...users, ...counterboys];
+    // One query and one connection per lookup, including for simultaneous OTP requests.
+    const roles = [
+      ['dealers', 'dealer'],
+      ['electricians', 'electrician'],
+      ['app_users', 'user'],
+      ['counterboys', 'counterboy'],
+    ] as const;
+    const queries = roles.map(([table, role]) => `
+      SELECT '${role}' AS role, id::text AS id, phone, name, "joinedDate" AS "createdAt"
+      FROM "${table}"
+      WHERE phone = $1
+        OR regexp_replace(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), '^0+', '')
+          = regexp_replace($2, '^0+', '')
+    `);
+    return this.dealerRepository.query(queries.join(' UNION ALL '), [phone, normalizedPhone]);
   }
 
   async findPrimaryRegistrationByPhone(phone: string): Promise<PhoneRegistrationMatch | null> {
@@ -193,26 +200,6 @@ export class CrossRolePhoneService {
       name: row.name,
       createdAt: row.joinedDate,
     };
-  }
-
-  private async findMatchesInRepository<T extends { id: string; phone: string; name?: string; joinedDate?: Date }>(
-    repository: Repository<T>,
-    alias: string,
-    rawPhone: string,
-    normalizedPhone: string,
-    role: RegisteredMobileRole,
-  ): Promise<PhoneRegistrationMatch[]> {
-    const rows = await repository
-      .createQueryBuilder(alias)
-      .select([`${alias}.id`, `${alias}.phone`, `${alias}.name`, `${alias}.joinedDate`])
-      .where(`${alias}.phone = :rawPhone`, { rawPhone })
-      .orWhere(
-        `regexp_replace(regexp_replace(COALESCE(${alias}.phone, ''), '\\D', '', 'g'), '^0+', '') = regexp_replace(:normalizedPhone, '^0+', '')`,
-        { normalizedPhone },
-      )
-      .getMany();
-
-    return rows.map((row) => this.toMatch(role, row));
   }
 
   private async deleteRegistration(match: PhoneRegistrationMatch): Promise<void> {

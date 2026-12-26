@@ -113,6 +113,9 @@ export class Electrician {
   })
   kycStatus: KYCStatus;
 
+  @Column({ type: 'timestamptz', nullable: true })
+  kycSubmittedAt: Date | null;
+
   @Column({ nullable: true })
   aadharNumber: string;
 

@@ -1480,7 +1480,7 @@ export class MobileAuthService {
           gstDocument: user.gstDocument ?? null,
           kycRejectionReason: user.kycRejectionReason ?? null,
           hasPassword: !!user.passwordHash,
-          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt),
+          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt, user.appInstalled),
           firstAppLoginAt: user.firstAppLoginAt ?? null,
           role: 'electrician',
         };
@@ -1522,7 +1522,7 @@ export class MobileAuthService {
           gstDocument: user.gstDocument ?? null,
           kycRejectionReason: user.kycRejectionReason ?? null,
           hasPassword: !!user.passwordHash,
-          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt),
+          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt, user.appInstalled),
           firstAppLoginAt: user.firstAppLoginAt ?? null,
           role: 'dealer',
         };
@@ -1562,7 +1562,7 @@ export class MobileAuthService {
           gstDocument: user.gstDocument ?? null,
           kycRejectionReason: user.kycRejectionReason ?? null,
           hasPassword: !!user.passwordHash,
-          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt),
+          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt, user.appInstalled),
           firstAppLoginAt: user.firstAppLoginAt ?? null,
           role: 'user',
         };
@@ -1604,7 +1604,7 @@ export class MobileAuthService {
           panDocument: user.panDocument ?? null,
           gstDocument: user.gstDocument ?? null,
           hasPassword: !!user.passwordHash,
-          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt),
+          appInstalled: hasRecordedAppInstall(user.firstAppLoginAt, user.appInstalled),
           firstAppLoginAt: user.firstAppLoginAt ?? null,
           role: 'counterboy',
         };

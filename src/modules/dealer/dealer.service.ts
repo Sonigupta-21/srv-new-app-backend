@@ -46,24 +46,9 @@ export class DealerService {
   }
 
   private getActivityStatus(dealer: Dealer): 'proactive' | 'active' | 'inactive' {
-    if (
-      dealer.status === UserStatus.INACTIVE ||
-      dealer.status === UserStatus.SUSPENDED ||
-      !hasRecordedAppInstall((dealer as any).firstAppLoginAt)
-    ) {
-      return 'inactive';
-    }
-
-    const activityValue = (dealer as any).lastActivityAt ?? (dealer as any).updatedAt ?? dealer.joinedDate;
-    const activityAt = activityValue ? new Date(activityValue) : null;
-    const daysSinceActivity = activityAt && !Number.isNaN(activityAt.getTime())
-      ? Math.max(0, (Date.now() - activityAt.getTime()) / (24 * 60 * 60 * 1000))
-      : Number.POSITIVE_INFINITY;
-    const isEngaged = Number(dealer.electricianCount ?? 0) >= 5 ||
-      Number(dealer.totalOrders ?? 0) >= 3 || Number(dealer.achievedTarget ?? 0) > 0;
-    if (daysSinceActivity <= 7 && isEngaged) return 'proactive';
-    if (daysSinceActivity <= 30 || Number(dealer.electricianCount ?? 0) > 0 ||
-        Number(dealer.totalOrders ?? 0) > 0 || Number(dealer.achievedTarget ?? 0) > 0) return 'active';
+    const electricianCount = Number(dealer.electricianCount ?? 0);
+    if (electricianCount > 20) return 'proactive';
+    if (electricianCount > 0) return 'active';
     return 'inactive';
   }
 
@@ -78,14 +63,14 @@ export class DealerService {
               return {
                 ...electricianRest,
                 hasPassword: Boolean(electricianPasswordHash),
-                appInstalled: hasRecordedAppInstall((electrician as any).firstAppLoginAt),
+                appInstalled: hasRecordedAppInstall((electrician as any).firstAppLoginAt, (electrician as any).appInstalled),
                 firstAppLoginAt: (electrician as any).firstAppLoginAt ?? null,
               };
             }),
           }
         : {}),
       hasPassword: Boolean(passwordHash),
-      appInstalled: hasRecordedAppInstall((dealer as any).firstAppLoginAt),
+      appInstalled: hasRecordedAppInstall((dealer as any).firstAppLoginAt, (dealer as any).appInstalled),
       firstAppLoginAt: (dealer as any).firstAppLoginAt ?? null,
       activityStatus: this.getActivityStatus(dealer),
     };
@@ -392,6 +377,7 @@ export class DealerService {
     dateTo?: string,
     dateField?: 'joined' | 'installed',
     includeMedia: boolean = false,
+    activityStatus?: 'proactive' | 'active' | 'inactive',
   ) {
     const skip = (page - 1) * limit;
     const queryBuilder = this.dealerRepository
@@ -425,17 +411,17 @@ export class DealerService {
 
     if (status === UserStatus.ACTIVE || status === UserStatus.PENDING) {
       queryBuilder.andWhere(
-        'dealer.status = :status AND dealer.firstAppLoginAt IS NOT NULL',
+        'dealer.status = :status AND (dealer.appInstalled = true OR dealer.firstAppLoginAt IS NOT NULL)',
         { status },
       );
     } else if (status === UserStatus.INACTIVE) {
       queryBuilder.andWhere(
-        '(dealer.firstAppLoginAt IS NULL OR dealer.status IN (:...inactiveStatuses))',
+        '((dealer.appInstalled = false AND dealer.firstAppLoginAt IS NULL) OR dealer.status IN (:...inactiveStatuses))',
         { inactiveStatuses: [UserStatus.INACTIVE, UserStatus.SUSPENDED] },
       );
     } else if (status === UserStatus.SUSPENDED) {
       queryBuilder.andWhere(
-        'dealer.status = :status AND dealer.firstAppLoginAt IS NOT NULL',
+        'dealer.status = :status AND (dealer.appInstalled = true OR dealer.firstAppLoginAt IS NOT NULL)',
         { status },
       );
     }
@@ -461,9 +447,25 @@ export class DealerService {
     }
 
     if (appInstalled === true) {
-      queryBuilder.andWhere('dealer.firstAppLoginAt IS NOT NULL');
+      queryBuilder.andWhere('(dealer.appInstalled = true OR dealer.firstAppLoginAt IS NOT NULL)');
     } else if (appInstalled === false) {
-      queryBuilder.andWhere('dealer.firstAppLoginAt IS NULL');
+      queryBuilder.andWhere('(dealer.appInstalled = false AND dealer.firstAppLoginAt IS NULL)');
+    }
+
+    if (activityStatus) {
+      const associatedElectricianCount = `(SELECT COUNT(DISTINCT e.id) FROM electricians e WHERE
+        e."dealerId"::text = dealer.id::text
+        OR (e."dealerId" IS NULL AND NULLIF(btrim(dealer."dealerCode"), '') IS NOT NULL
+          AND upper(btrim(e."fallbackDealerCode")) = upper(btrim(dealer."dealerCode")))
+        OR (e."dealerId" IS NULL AND RIGHT(regexp_replace(COALESCE(e."fallbackDealerPhone", ''), '\\D', '', 'g'), 10)
+          = RIGHT(regexp_replace(COALESCE(dealer."phone", ''), '\\D', '', 'g'), 10)))`;
+      if (activityStatus === 'proactive') {
+        queryBuilder.andWhere(`${associatedElectricianCount} > 20`);
+      } else if (activityStatus === 'active') {
+        queryBuilder.andWhere(`${associatedElectricianCount} BETWEEN 1 AND 20`);
+      } else {
+        queryBuilder.andWhere(`${associatedElectricianCount} = 0`);
+      }
     }
 
     const filterByInstallDate = dateField === 'installed' || appInstalled === true;
@@ -1294,11 +1296,11 @@ export class DealerService {
     const row = await this.dealerRepository
       .createQueryBuilder('d')
       .select('COUNT(*)::int', 'total')
-      .addSelect('COUNT(*) FILTER (WHERE d.status = :active AND d.firstAppLoginAt IS NOT NULL)::int', 'active')
-      .addSelect('COUNT(*) FILTER (WHERE d.status = :pending AND d.firstAppLoginAt IS NOT NULL)::int', 'pending')
-      .addSelect('COUNT(*) FILTER (WHERE d.firstAppLoginAt IS NULL OR d.status IN (:...inactiveStatuses))::int', 'inactive')
-      .addSelect('COUNT(*) FILTER (WHERE d.firstAppLoginAt IS NOT NULL)::int', 'installed')
-      .addSelect('COUNT(*) FILTER (WHERE d.firstAppLoginAt IS NULL)::int', 'notInstalled')
+      .addSelect('COUNT(*) FILTER (WHERE d.status = :active AND (d.appInstalled = true OR d.firstAppLoginAt IS NOT NULL))::int', 'active')
+      .addSelect('COUNT(*) FILTER (WHERE d.status = :pending AND (d.appInstalled = true OR d.firstAppLoginAt IS NOT NULL))::int', 'pending')
+      .addSelect('COUNT(*) FILTER (WHERE (d.appInstalled = false AND d.firstAppLoginAt IS NULL) OR d.status IN (:...inactiveStatuses))::int', 'inactive')
+      .addSelect('COUNT(*) FILTER (WHERE d.appInstalled = true OR d.firstAppLoginAt IS NOT NULL)::int', 'installed')
+      .addSelect('COUNT(*) FILTER (WHERE d.appInstalled = false AND d.firstAppLoginAt IS NULL)::int', 'notInstalled')
       .setParameters({
         active: UserStatus.ACTIVE,
         pending: UserStatus.PENDING,

@@ -149,8 +149,10 @@ export class ElectricianService {
       scanWeeksLast28Days: activity?.scanWeeksLast28Days ?? 0,
       activityStatus: getElectricianActivityStatus({
         accountStatus: electrician.status,
+        appInstalled: Boolean((electrician as any).appInstalled),
         scanDaysLast30Days: activity?.scanDaysLast30Days ?? 0,
         scanDaysLast60Days: activity?.scanDaysLast60Days ?? 0,
+        scanWeeksLast28Days: activity?.scanWeeksLast28Days ?? 0,
         firstAppLoginAt: electrician.firstAppLoginAt,
       }),
     };
@@ -176,7 +178,7 @@ export class ElectricianService {
           }
         : {}),
       hasPassword: Boolean(passwordHash),
-      appInstalled: hasRecordedAppInstall((electrician as any).firstAppLoginAt),
+      appInstalled: hasRecordedAppInstall((electrician as any).firstAppLoginAt, (electrician as any).appInstalled),
       firstAppLoginAt: (electrician as any).firstAppLoginAt ?? null,
     };
   }
@@ -387,19 +389,19 @@ export class ElectricianService {
       throw new BadRequestException('Invalid electrician activity status');
     }
 
-      const windowStart = `((((now() AT TIME ZONE 'Asia/Kolkata')::date - 59)::timestamp) AT TIME ZONE 'Asia/Kolkata')`;
+      const monthStart = `((((now() AT TIME ZONE 'Asia/Kolkata')::date - 29)::timestamp) AT TIME ZONE 'Asia/Kolkata')`;
       const recentScan = `EXISTS (SELECT 1 FROM "scans" s
         WHERE s."userId" = electrician.id::text AND s."role" = :activityRole
-          AND s."scannedAt" >= ${windowStart} AND s."scannedAt" <= now())`;
-      const monthStart = `((((now() AT TIME ZONE 'Asia/Kolkata')::date - 29)::timestamp) AT TIME ZONE 'Asia/Kolkata')`;
+          AND s."scannedAt" >= ${monthStart} AND s."scannedAt" <= now())`;
       const frequentScans = `(SELECT COUNT(DISTINCT (s."scannedAt" AT TIME ZONE 'Asia/Kolkata')::date) FROM "scans" s
         WHERE s."userId" = electrician.id::text AND s."role" = :activityRole
-          AND s."scannedAt" >= ${monthStart} AND s."scannedAt" <= now()) > 15`;
-      const eligible = 'electrician.status NOT IN (:...inactiveAccountStatuses) AND electrician.firstAppLoginAt IS NOT NULL';
+          AND s."scannedAt" >= ${monthStart} AND s."scannedAt" <= now()) >= 5`;
+      const installedCondition = '(electrician.appInstalled = true OR electrician.firstAppLoginAt IS NOT NULL)';
+      const eligible = `electrician.status NOT IN (:...inactiveAccountStatuses) AND ${installedCondition}`;
       const conditions = {
         proactive: `(${eligible}) AND ${recentScan} AND ${frequentScans}`,
         active: `(${eligible}) AND ${recentScan} AND NOT (${frequentScans})`,
-        inactive: `(electrician.status IN (:...inactiveAccountStatuses) OR electrician.firstAppLoginAt IS NULL OR NOT ${recentScan})`,
+        inactive: `(electrician.status IN (:...inactiveAccountStatuses) OR NOT ${installedCondition} OR NOT ${recentScan})`,
       };
 
     if (kycStatus) {
@@ -480,14 +482,14 @@ export class ElectricianService {
     };
     const summaryRow = await queryBuilder.clone()
       .select('COUNT(DISTINCT electrician.id)::int', 'total')
-      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.firstAppLoginAt IS NOT NULL)::int', 'installed')
-      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.firstAppLoginAt IS NULL)::int', 'notInstalled')
+      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.appInstalled = true OR electrician.firstAppLoginAt IS NOT NULL)::int', 'installed')
+      .addSelect('COUNT(DISTINCT electrician.id) FILTER (WHERE electrician.appInstalled = false AND electrician.firstAppLoginAt IS NULL)::int', 'notInstalled')
       .addSelect(`COUNT(DISTINCT electrician.id) FILTER (WHERE ${conditions.inactive})::int`, 'inactive')
       .setParameters(activityParameters)
       .getRawOne<{ total: number; installed: number; notInstalled: number; inactive: number }>();
     if (activityStatus) queryBuilder.andWhere(conditions[activityStatus], activityParameters);
-    if (appInstalled === true) queryBuilder.andWhere('electrician.firstAppLoginAt IS NOT NULL');
-    if (appInstalled === false) queryBuilder.andWhere('electrician.firstAppLoginAt IS NULL');
+    if (appInstalled === true) queryBuilder.andWhere('(electrician.appInstalled = true OR electrician.firstAppLoginAt IS NOT NULL)');
+    if (appInstalled === false) queryBuilder.andWhere('(electrician.appInstalled = false AND electrician.firstAppLoginAt IS NULL)');
 
     queryBuilder
       .orderBy(filteredDateColumn, 'DESC')
@@ -527,12 +529,15 @@ export class ElectricianService {
       throw new NotFoundException('Electrician not found');
     }
 
-    const [scanActivity, redemptionCounts] = await Promise.all([
-      this.getScanActivity([electrician.id]), this.getRedemptionCounts([electrician.id]),
+    const [scanActivity, redemptionCounts, redeemedPointTotals] = await Promise.all([
+      this.getScanActivity([electrician.id]),
+      this.getRedemptionCounts([electrician.id]),
+      this.getRedeemedPointTotals([electrician.id]),
     ]);
     return this.withScanActivity({
       ...electrician,
       totalRedemptions: redemptionCounts.get(electrician.id) ?? 0,
+      totalRedeemedPoints: redeemedPointTotals.get(electrician.id) ?? 0,
       dealerName: (electrician as any).dealer?.name ?? electrician.fallbackDealerName ?? 'SRV Dealer',
       dealerPhone: (electrician as any).dealer?.phone ?? electrician.fallbackDealerPhone ?? null,
       dealerCode: (electrician as any).dealer?.dealerCode ?? electrician.fallbackDealerCode ?? null,
@@ -1191,7 +1196,7 @@ export class ElectricianService {
     return { categories: rows.map(r => r.subCategory).filter(Boolean) };
   }
 
-  async getTop(from: string, to: string, sortBy: string = 'points', limit: number = 10, dealerId?: string) {
+  async getTop(from: string, to: string, sortBy: string = 'points', limit: number | undefined = 10, dealerId?: string, minPoints?: number) {
     const now = new Date();
     const fallbackFrom = new Date(now);
     fallbackFrom.setDate(fallbackFrom.getDate() - 30);
@@ -1205,13 +1210,21 @@ export class ElectricianService {
       }
       return new Date(value);
     };
-    const fromDate = allTime ? new Date(0) : parseDateBoundary(from, false) ?? fallbackFrom;
-    const toDate = parseDateBoundary(to, true) ?? now;
-    if (Number.isNaN(fromDate.getTime())) {
-      fromDate.setTime(fallbackFrom.getTime());
+    const parsedFrom = allTime ? new Date(0) : parseDateBoundary(from, false);
+    const parsedTo = parseDateBoundary(to, true);
+    if (from && !allTime && (!parsedFrom || Number.isNaN(parsedFrom.getTime()))) {
+      throw new BadRequestException('from must use the YYYY-MM-DD format');
     }
-    if (Number.isNaN(toDate.getTime())) {
-      toDate.setTime(now.getTime());
+    if (to && (!parsedTo || Number.isNaN(parsedTo.getTime()))) {
+      throw new BadRequestException('to must use the YYYY-MM-DD format');
+    }
+    const fromDate = parsedFrom ?? fallbackFrom;
+    const toDate = parsedTo ?? now;
+    if (fromDate > toDate) {
+      throw new BadRequestException('from cannot be after to');
+    }
+    if (minPoints !== undefined && (!Number.isFinite(minPoints) || minPoints < 0)) {
+      throw new BadRequestException('minPoints must be zero or greater');
     }
 
     const electricianQuery = this.electricianRepository
@@ -1295,42 +1308,47 @@ export class ElectricianService {
         totalScans: actualScanCounts.get(e.id)?.totalScans ?? 0,
         activityStatus: getElectricianActivityStatus({
           accountStatus: e.status,
+          appInstalled: Boolean((e as any).appInstalled),
           firstAppLoginAt: e.firstAppLoginAt,
           scanDaysLast30Days: actualScanCounts.get(e.id)?.scanDaysLast30Days ?? 0,
           scanDaysLast60Days: actualScanCounts.get(e.id)?.scanDaysLast60Days ?? 0,
+          scanWeeksLast28Days: actualScanCounts.get(e.id)?.scanWeeksLast28Days ?? 0,
         }),
         totalRedemptions: actualRedemptionCounts.get(e.id) ?? 0,
         periodPoints: s ? Number(s.periodPoints) : 0,
         periodScans: s ? Number(s.periodScans) : 0,
         periodRedemptions: r ? Number(r.periodRedemptions) : 0,
-        redeemedPoints: r ? Number(r.redeemedPoints) : 0,
+        periodRedeemedPoints: r ? Number(r.redeemedPoints) : 0,
         totalRedeemedPoints: totalRedeemedPoints.get(e.id) ?? 0,
       };
     });
 
-    result.sort((a, b) => {
+    const visibleResult = allTime
+      ? result
+      : result.filter(e => e.periodScans > 0);
+    const pointsFilteredResult = Number.isFinite(minPoints)
+      ? visibleResult.filter(e => Number(allTime ? e.totalPoints : e.periodPoints) >= Number(minPoints))
+      : visibleResult;
+
+    pointsFilteredResult.sort((a, b) => {
       if (sortBy === 'wallet') return Number(b.walletBalance) - Number(a.walletBalance);
-      if (sortBy === 'scans') return b.periodScans - a.periodScans;
-      if (sortBy === 'redeemedPoints') return b.redeemedPoints - a.redeemedPoints;
+      if (sortBy === 'scans') return Number(allTime ? b.totalScans : b.periodScans) - Number(allTime ? a.totalScans : a.periodScans);
+      if (sortBy === 'redeemedPoints') return Number(allTime ? b.totalRedeemedPoints : b.periodRedeemedPoints) - Number(allTime ? a.totalRedeemedPoints : a.periodRedeemedPoints);
       if (sortBy === 'redemptions') return b.periodRedemptions - a.periodRedemptions;
-      return b.periodPoints - a.periodPoints;
+      return Number(allTime ? b.totalPoints : b.periodPoints) - Number(allTime ? a.totalPoints : a.periodPoints);
     });
 
+    const safeLimit = limit === undefined ? undefined : Number.isFinite(limit) ? Math.max(1, Math.min(limit, 100)) : 10;
+    const data = safeLimit === undefined ? pointsFilteredResult : pointsFilteredResult.slice(0, safeLimit);
+    const summaryRows = data;
     const summary = {
-      electricianCount: electricians.length,
-      totalPoints: electricians.reduce((sum, electrician) => sum + Number(electrician.totalPoints ?? 0), 0),
-      totalScans: electricians.reduce(
-        (sum, electrician) => sum + Number(actualScanCounts.get(electrician.id)?.totalScans ?? 0),
-        0,
-      ),
-      totalRedeemedPoints: electricians.reduce(
-        (sum, electrician) => sum + Number(totalRedeemedPoints.get(electrician.id) ?? 0),
-        0,
-      ),
+      electricianCount: summaryRows.length,
+      totalPoints: summaryRows.reduce((sum, electrician) => sum + Number(allTime ? electrician.totalPoints : electrician.periodPoints ?? 0), 0),
+      totalScans: summaryRows.reduce((sum, electrician) => sum + Number(allTime ? electrician.totalScans : electrician.periodScans ?? 0), 0),
+      totalRedeemedPoints: summaryRows.reduce((sum, electrician) => sum + Number(allTime ? electrician.totalRedeemedPoints : electrician.periodRedeemedPoints ?? 0), 0),
     };
 
-    const safeLimit = Number.isFinite(limit) ? Math.max(1, Math.min(limit, 100)) : 10;
-    return { data: result.slice(0, safeLimit), summary };
+    return { data, summary };
   }
 
   async getTierCounts() {
@@ -1352,8 +1370,8 @@ export class ElectricianService {
     const row = await this.electricianRepository
       .createQueryBuilder('e')
       .select('COUNT(*)::int', 'total')
-      .addSelect('COUNT(*) FILTER (WHERE e.firstAppLoginAt IS NOT NULL)::int', 'installed')
-      .addSelect('COUNT(*) FILTER (WHERE e.firstAppLoginAt IS NULL)::int', 'notInstalled')
+      .addSelect('COUNT(*) FILTER (WHERE e.appInstalled = true OR e.firstAppLoginAt IS NOT NULL)::int', 'installed')
+      .addSelect('COUNT(*) FILTER (WHERE e.appInstalled = false AND e.firstAppLoginAt IS NULL)::int', 'notInstalled')
       .getRawOne();
     return {
       total: Number(row?.total ?? 0),

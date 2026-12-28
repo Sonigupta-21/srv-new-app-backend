@@ -114,9 +114,15 @@ export class ElectricianController {
     @Query('sortBy') sortBy = 'points',
     @Query('limit') limit = '10',
     @Query('dealerId') dealerId?: string,
+    @Query('minPoints') minPoints?: string,
     @Query('includeSummary') includeSummary?: string,
   ) {
-    return this.electricianService.getTop(from, to, sortBy, parseInt(limit), dealerId, includeSummary === 'true');
+    const parsedLimit = limit === 'all' ? undefined : parseInt(limit, 10);
+    return this.electricianService.getTop(
+      from, to, sortBy, parsedLimit, dealerId,
+      minPoints === undefined ? undefined : Number(minPoints),
+      includeSummary === 'true',
+    );
   }
 
   @Post('kyc/approve-all')

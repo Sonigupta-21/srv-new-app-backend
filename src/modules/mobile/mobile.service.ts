@@ -36,6 +36,7 @@ import { extractQrCodeCandidates } from '../../common/utils/qr-code.util';
 import { hasBankTransferDestination } from '../../common/utils/bank-transfer.util';
 import { isQrRedeemable } from '../../common/utils/qr-eligibility.util';
 import { resolveSpendableRewardBalance } from '../../common/utils/reward-balance.util';
+import { InactivityNotificationService } from '../notification/inactivity-notification.service';
 
 const PRODUCT_ORDER_STATUS_LABELS: Record<ProductOrderStatus, string> = {
   [ProductOrderStatus.PENDING]: 'Pending',
@@ -101,6 +102,7 @@ export class MobileService {
     @InjectRepository(AppActivityEvent)
     private appActivityRepository: Repository<AppActivityEvent>,
     private readonly tierService: TierService,
+    private readonly inactivityNotificationService: InactivityNotificationService,
   ) {}
 
   private getPublicBaseUrl() {
@@ -1015,6 +1017,14 @@ export class MobileService {
   }
 
   async getNotifications(userId?: string, role?: string) {
+    const isElectrician = userId
+      ? this.normalizeRole(role) === UserRole.ELECTRICIAN
+        || Boolean(await this.electricianRepository.findOne({ where: { id: userId }, select: ['id'] }))
+      : false;
+    if (userId && isElectrician) {
+      await this.inactivityNotificationService.ensureInactiveNotification(userId);
+    }
+
     const notifications = await this.notificationRepository
       .createQueryBuilder('notification')
       .where('notification.status = :status', { status: 'sent' })

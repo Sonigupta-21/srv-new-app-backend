@@ -24,6 +24,7 @@ import { GiftOrder } from '../../database/entities/gift-order.entity';
 import { ProductCategory } from '../../database/entities/product-category.entity';
 import { AppActivityEvent } from '../../database/entities/app-activity-event.entity';
 import { TierModule } from '../../common/services/tier.module';
+import { NotificationModule } from '../notification/notification.module';
 
 @Module({
   imports: [
@@ -34,6 +35,7 @@ import { TierModule } from '../../common/services/tier.module';
     ]),
     MobileAuthModule,
     TierModule,
+    NotificationModule,
   ],
   controllers: [MobileController],
   providers: [MobileService],

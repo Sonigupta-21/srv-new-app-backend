@@ -468,6 +468,22 @@ export class DealerService {
       queryBuilder.andWhere('(dealer.appInstalled = false AND dealer.firstAppLoginAt IS NULL)');
     }
 
+    if (activityStatus) {
+      const associatedElectricianCount = `(SELECT COUNT(DISTINCT e.id) FROM electricians e WHERE
+        e."dealerId"::text = dealer.id::text
+        OR (e."dealerId" IS NULL AND NULLIF(btrim(dealer."dealerCode"), '') IS NOT NULL
+          AND upper(btrim(e."fallbackDealerCode")) = upper(btrim(dealer."dealerCode")))
+        OR (e."dealerId" IS NULL AND RIGHT(regexp_replace(COALESCE(e."fallbackDealerPhone", ''), '\\D', '', 'g'), 10)
+          = RIGHT(regexp_replace(COALESCE(dealer."phone", ''), '\\D', '', 'g'), 10)))`;
+      if (activityStatus === 'proactive') {
+        queryBuilder.andWhere(`${associatedElectricianCount} > 20`);
+      } else if (activityStatus === 'active') {
+        queryBuilder.andWhere(`${associatedElectricianCount} BETWEEN 1 AND 20`);
+      } else {
+        queryBuilder.andWhere(`${associatedElectricianCount} = 0`);
+      }
+    }
+
     const filterByInstallDate = dateField === 'installed' || appInstalled === true;
     if (filterByInstallDate) {
       queryBuilder.andWhere('dealer.firstAppLoginAt IS NOT NULL');

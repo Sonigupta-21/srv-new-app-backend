@@ -56,7 +56,7 @@ export class CounterBoyService {
       dealerName: dealer?.name ?? null,
       dealerPhone: dealer?.phone ?? null,
       dealerCode: dealer?.dealerCode ?? null,
-      appInstalled: hasRecordedAppInstall(counterboy.firstAppLoginAt),
+      appInstalled: hasRecordedAppInstall(counterboy.firstAppLoginAt, counterboy.appInstalled),
       firstAppLoginAt: counterboy.firstAppLoginAt ?? null,
       hasPassword: Boolean(passwordHash),
     };
@@ -191,9 +191,9 @@ export class CounterBoyService {
       query.andWhere('cb.city = :city', { city });
     }
     if (appInstalled === true) {
-      query.andWhere('cb.firstAppLoginAt IS NOT NULL');
+      query.andWhere('(cb.appInstalled = true OR cb.firstAppLoginAt IS NOT NULL)');
     } else if (appInstalled === false) {
-      query.andWhere('cb.firstAppLoginAt IS NULL');
+      query.andWhere('(cb.appInstalled = false AND cb.firstAppLoginAt IS NULL)');
     }
 
     const total = await query.clone().getCount();

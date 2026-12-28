@@ -49,7 +49,7 @@ export class AppUserService {
     const { passwordHash, ...rest } = user;
     return {
       ...rest,
-      appInstalled: hasRecordedAppInstall(user.firstAppLoginAt),
+      appInstalled: hasRecordedAppInstall(user.firstAppLoginAt, user.appInstalled),
       firstAppLoginAt: user.firstAppLoginAt ?? null,
       hasPassword: Boolean(passwordHash),
     };
@@ -229,9 +229,9 @@ export class AppUserService {
       query.andWhere('u.city = :city', { city });
     }
     if (appInstalled === true) {
-      query.andWhere('u.firstAppLoginAt IS NOT NULL');
+      query.andWhere('(u.appInstalled = true OR u.firstAppLoginAt IS NOT NULL)');
     } else if (appInstalled === false) {
-      query.andWhere('u.firstAppLoginAt IS NULL');
+      query.andWhere('(u.appInstalled = false AND u.firstAppLoginAt IS NULL)');
     }
 
     if (kycReview) filterKycReview(query);

@@ -6,13 +6,15 @@ export type ElectricianActivityStatus = 'proactive' | 'active' | 'inactive';
 export function getElectricianActivityStatus(input: {
   accountStatus: UserStatus | string;
   firstAppLoginAt?: Date | string | null;
+  appInstalled?: boolean | null;
   scanDaysLast30Days: number;
-  scanDaysLast60Days: number;
+  scanDaysLast60Days?: number;
+  scanWeeksLast28Days: number;
 }): ElectricianActivityStatus {
   if (input.accountStatus === UserStatus.INACTIVE || input.accountStatus === UserStatus.SUSPENDED ||
-      !hasRecordedAppInstall(input.firstAppLoginAt) || input.scanDaysLast60Days <= 0) {
+      !hasRecordedAppInstall(input.firstAppLoginAt, input.appInstalled) || input.scanDaysLast30Days <= 0) {
     return 'inactive';
   }
-  if (input.scanDaysLast30Days > 15) return 'proactive';
+  if (input.scanDaysLast30Days >= 5) return 'proactive';
   return 'active';
 }

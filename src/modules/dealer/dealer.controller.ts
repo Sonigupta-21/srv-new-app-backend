@@ -109,7 +109,8 @@ export class DealerController {
     @Query('to') to: string,
     @Query('limit') limit = '10',
   ) {
-    return this.dealerService.getTop(from, to, parseInt(limit));
+    const parsedLimit = limit.toLowerCase() === 'all' ? undefined : Number.parseInt(limit, 10);
+    return this.dealerService.getTop(from, to, Number.isFinite(parsedLimit) ? parsedLimit : undefined);
   }
 
   @Get('sub-dealers')
@@ -219,6 +220,15 @@ export class DealerController {
     @Query('search') search?: string,
   ) {
     return this.dealerService.getDealerElectricians(id, parseInt(page), parseInt(limit), search);
+  }
+
+  @Post(':id/transfer-electricians')
+  @ApiOperation({ summary: 'Move selected electricians to another dealer' })
+  transferElectricians(
+    @Param('id') id: string,
+    @Body() body: { electricianIds?: string[]; targetDealerId?: string },
+  ) {
+    return this.dealerService.transferElectricians(id, body.electricianIds ?? [], body.targetDealerId ?? '');
   }
 
   @Get(':id/wallet')

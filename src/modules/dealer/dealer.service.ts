@@ -84,7 +84,7 @@ export class DealerService {
                 NULLIF(upper(btrim("dealerCode")), '') AS code,
                 right(regexp_replace(COALESCE(phone, ''), '\\D', '', 'g'), 10) AS phone
          FROM dealers
-         WHERE $1::uuid[] IS NULL OR id = ANY($1::uuid[])
+          WHERE $1::text[] IS NULL OR id = ANY($1::text[])
        ), fallback_keys AS (
          SELECT id,
                 upper(btrim("fallbackDealerCode")) AS code,
@@ -92,8 +92,8 @@ export class DealerService {
          FROM electricians
          WHERE "dealerId" IS NULL
        ), associations AS (
-         SELECT d.id AS "dealerId", e.id AS "electricianId"
-         FROM dealer_keys d JOIN electricians e ON e."dealerId" = d.id
+          SELECT d.id AS "dealerId", e.id AS "electricianId"
+          FROM dealer_keys d JOIN electricians e ON e."dealerId"::text = d.id::text
          UNION ALL
          SELECT d.id, e.id FROM dealer_keys d JOIN fallback_keys e ON e.code = d.code
          UNION ALL
@@ -291,6 +291,39 @@ export class DealerService {
       }
       if (sourcePhone) await manager.query('DELETE FROM "sub_dealers" WHERE "id"::text = $1', [id]);
       return { movedElectricians: moved.length, dealer: target };
+    });
+  }
+
+  async transferElectricians(sourceDealerId: string, electricianIds: string[], targetDealerId: string) {
+    if (!targetDealerId || sourceDealerId === targetDealerId) {
+      throw new BadRequestException('Choose a different destination dealer');
+    }
+    const ids = [...new Set(electricianIds.filter((id) => typeof id === 'string' && id.trim()))];
+    if (!ids.length) throw new BadRequestException('Select at least one electrician');
+
+    return this.dealerRepository.manager.transaction(async (manager) => {
+      const dealers = await manager.query(
+        'SELECT "id" FROM "dealers" WHERE "id"::text = ANY($1::text[]) FOR UPDATE',
+        [[sourceDealerId, targetDealerId]],
+      );
+      if (dealers.length !== 2) throw new NotFoundException('Source or destination dealer not found');
+
+      const moved = await manager.query(
+        `UPDATE "electricians"
+         SET "dealerId" = $1, "updatedAt" = now()
+         WHERE "id"::text = ANY($2::text[]) AND "dealerId"::text = $3
+         RETURNING "id"`,
+        [targetDealerId, ids, sourceDealerId],
+      );
+      if (!moved.length) throw new ConflictException('No selected electricians are linked to the source dealer');
+
+      await manager.query(
+        `UPDATE "dealers" d SET "electricianCount" =
+          (SELECT COUNT(*) FROM "electricians" e WHERE e."dealerId"::text = d."id"::text),
+          "updatedAt" = now() WHERE d."id"::text = ANY($1::text[])`,
+        [[sourceDealerId, targetDealerId]],
+      );
+      return { movedElectricians: moved.length };
     });
   }
 
@@ -1261,7 +1294,7 @@ export class DealerService {
     };
   }
 
-  async getTop(from: string, to: string, limit: number = 10) {
+  async getTop(from: string, to: string, limit?: number) {
     const now = new Date();
     const fallbackFrom = new Date(now);
     fallbackFrom.setDate(fallbackFrom.getDate() - 30);
@@ -1277,6 +1310,9 @@ export class DealerService {
     }
     toDate.setHours(23, 59, 59, 999);
 
+    const limitClause = Number.isFinite(limit) && (limit as number) > 0 ? 'LIMIT $3' : '';
+    const queryParams: any[] = [fromDate, toDate];
+    if (limitClause) queryParams.push(limit);
     const results = await this.dealerRepository.query(
       `SELECT d."id"::text AS "dealerId", COUNT(DISTINCT e."id")::int AS "periodElectricians"
        FROM "dealers" d
@@ -1290,8 +1326,8 @@ export class DealerService {
        WHERE e."joinedDate" >= $1 AND e."joinedDate" <= $2
        GROUP BY d."id"
        ORDER BY COUNT(DISTINCT e."id") DESC
-       LIMIT $3`,
-      [fromDate, toDate, limit],
+       ${limitClause}`,
+      queryParams,
     );
 
     if (results.length === 0) return [];

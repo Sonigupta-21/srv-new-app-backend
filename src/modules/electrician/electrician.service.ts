@@ -83,16 +83,6 @@ export class ElectricianService {
     data.tier = await this.tierService.calculateElectricianTier(synchronizedBalance);
   }
 
-  private async getRedemptionCounts(ids: string[]): Promise<Map<string, number>> {
-    if (!ids.length) return new Map();
-    const rows = await this.electricianRepository.query(
-      `SELECT "userId", COUNT(*)::int AS count FROM redemptions
-       WHERE role = $1 AND "userId" = ANY($2::text[]) GROUP BY "userId"`,
-      [UserRole.ELECTRICIAN, ids],
-    );
-    return new Map(rows.map((row: { userId: string; count: number }) => [row.userId, Number(row.count)]));
-  }
-
   private async getRedeemedActivity(ids?: string[], period?: { from: Date; to: Date }): Promise<Map<string, { count: number; points: number }>> {
     if (ids?.length === 0) return new Map();
     const rows = await this.electricianRepository.query(
@@ -109,12 +99,12 @@ export class ElectricianService {
            SELECT r.id, r.status, r.points, r."processedAt"
            FROM gift_requests r
            WHERE r."userId" = g."userId" AND (
-             r.id = g."redemptionId" OR (
+             r.id::text = g."redemptionId"::text OR (
                g."redemptionId" IS NULL AND r.points = g."pointsUsed"
                AND (r.giftproductid IS NULL OR r.giftproductid = g."giftProductId")
                AND r."requestedAt" > g."orderedAt" - interval '5 minutes'
                AND r."requestedAt" < g."orderedAt" + interval '5 minutes'
-               AND NOT EXISTS (SELECT 1 FROM gift_orders explicit WHERE explicit."redemptionId" = r.id)
+               AND NOT EXISTS (SELECT 1 FROM gift_orders explicit WHERE explicit."redemptionId"::text = r.id::text)
              )
            )
            ORDER BY ABS(EXTRACT(EPOCH FROM (r."requestedAt" - g."orderedAt"))), r.id
@@ -556,12 +546,16 @@ export class ElectricianService {
     const [rawData, total] = await queryBuilder.getManyAndCount();
 
     const ids = rawData.map(e => e.id);
-    const [scanActivity, redemptionCounts, redeemedActivity] = await Promise.all([
-      this.getScanActivity(ids), this.getRedemptionCounts(ids), this.getRedeemedActivity(ids),
+    const [scanActivity, redeemedActivity] = await Promise.all([
+      this.getScanActivity(ids), this.getRedeemedActivity(ids),
     ]);
     const data = rawData.map(e => this.withScanActivity({
       ...e,
-      totalRedemptions: redemptionCounts.get(e.id) ?? 0,
+      // Total Points is the currently available points balance. Keep it
+      // aligned with walletBalance so the admin metrics cannot diverge.
+      totalPoints: e.walletBalance ?? e.totalPoints ?? 0,
+      walletBalance: e.walletBalance ?? e.totalPoints ?? 0,
+      totalRedemptions: redeemedActivity.get(e.id)?.count ?? 0,
       totalRedeemedPoints: redeemedActivity.get(e.id)?.points ?? 0,
       dealerName: (e as any).dealer?.name ?? e.fallbackDealerName ?? 'SRV Dealer',
       dealerPhone: (e as any).dealer?.phone ?? e.fallbackDealerPhone ?? null,
@@ -588,12 +582,15 @@ export class ElectricianService {
     }
 
     const ids = [electrician.id];
-    const [scanActivity, redemptionCounts, redeemedActivity] = await Promise.all([
-      this.getScanActivity(ids), this.getRedemptionCounts(ids), this.getRedeemedActivity(ids),
+    const [scanActivity, redeemedActivity] = await Promise.all([
+      this.getScanActivity(ids), this.getRedeemedActivity(ids),
     ]);
     return this.withScanActivity({
       ...electrician,
-      totalRedemptions: redemptionCounts.get(electrician.id) ?? 0,
+      // Use one source of truth for the available balance in detail views.
+      totalPoints: electrician.walletBalance ?? electrician.totalPoints ?? 0,
+      walletBalance: electrician.walletBalance ?? electrician.totalPoints ?? 0,
+      totalRedemptions: redeemedActivity.get(electrician.id)?.count ?? 0,
       totalRedeemedPoints: redeemedActivity.get(electrician.id)?.points ?? 0,
       dealerName: (electrician as any).dealer?.name ?? electrician.fallbackDealerName ?? 'SRV Dealer',
       dealerPhone: (electrician as any).dealer?.phone ?? electrician.fallbackDealerPhone ?? null,
@@ -1258,7 +1255,7 @@ export class ElectricianService {
     from: string,
     to: string,
     sortBy: string = 'points',
-    limit: number | undefined = 10,
+    limit: number | undefined = undefined,
     dealerId?: string,
     minPoints?: number,
     includeSummary = false,
@@ -1310,7 +1307,9 @@ export class ElectricianService {
     const scanMap = new Map(scanResults.map(r => [r.userId, r]));
     const byRedemption = sortBy === 'redemptions' || sortBy === 'redeemedPoints';
     const activityIds = [...(byRedemption ? redeemedActivity.keys() : scanMap.keys())];
-    const includeAll = sortBy === 'wallet' || (allTime && !byRedemption);
+    // All Time must include every active electrician, including those with
+    // zero redemptions, so the total-electrician summary stays complete.
+    const includeAll = sortBy === 'wallet' || allTime;
 
     const scope = this.electricianRepository.createQueryBuilder('e').where('1=1');
     if (dealerId) {
@@ -1319,7 +1318,11 @@ export class ElectricianService {
         { dealerId },
       );
     }
-    const leaderboardQuery = scope.clone().andWhere('e.status = :status', { status: UserStatus.ACTIVE });
+    // All Time must match the All Electricians count and include every
+    // electrician record. Date-scoped leaderboards remain limited to active
+    // accounts participating in the selected period.
+    const leaderboardQuery = scope.clone();
+    if (!allTime) leaderboardQuery.andWhere('e.status = :status', { status: UserStatus.ACTIVE });
     if (!includeAll && activityIds.length) leaderboardQuery.andWhere('e.id IN (:...ids)', { ids: activityIds });
 
     const [electricians, summaryElectricians] = await Promise.all([
@@ -1328,15 +1331,15 @@ export class ElectricianService {
     ]);
     const ids = electricians.map(electrician => electrician.id);
     const totalsIds = includeSummary ? summaryElectricians.map(electrician => electrician.id) : ids;
-    const [actualScanCounts, actualRedemptionCounts, lifetimeRedeemed] = await Promise.all([
+    const [actualScanCounts, lifetimeRedeemed] = await Promise.all([
       this.getScanActivity(totalsIds),
-      this.getRedemptionCounts(ids),
       this.getRedeemedActivity(totalsIds),
     ]);
 
     const result = electricians.map(e => {
       const s = scanMap.get(e.id);
       const r = redeemedActivity.get(e.id);
+      const availablePoints = Number(e.walletBalance ?? e.totalPoints ?? 0);
       return {
         id: e.id,
         name: e.name,
@@ -1345,10 +1348,10 @@ export class ElectricianService {
         city: e.city,
         state: e.state,
         tier: e.tier,
-        walletBalance: e.walletBalance,
-        totalPoints: e.totalPoints,
+        walletBalance: availablePoints,
+        totalPoints: availablePoints,
         totalScans: actualScanCounts.get(e.id)?.totalScans ?? 0,
-        totalRedemptions: actualRedemptionCounts.get(e.id) ?? 0,
+        totalRedemptions: lifetimeRedeemed.get(e.id)?.count ?? 0,
         totalRedeemedPoints: lifetimeRedeemed.get(e.id)?.points ?? 0,
         activityStatus: getElectricianActivityStatus({
           accountStatus: e.status,
@@ -1360,9 +1363,8 @@ export class ElectricianService {
         }),
         periodPoints: s ? Number(s.periodPoints) : 0,
         periodScans: s ? Number(s.periodScans) : 0,
-        periodRedemptions: r ? Number(r.periodRedemptions) : 0,
-        periodRedeemedPoints: r ? Number(r.redeemedPoints) : 0,
-        totalRedeemedPoints: totalRedeemedPoints.get(e.id) ?? 0,
+        periodRedemptions: r ? Number(r.count) : 0,
+        periodRedeemedPoints: r ? Number(r.points) : 0,
       };
     });
 
@@ -1383,7 +1385,9 @@ export class ElectricianService {
 
     const safeLimit = limit === undefined ? undefined : Number.isFinite(limit) ? Math.max(1, Math.min(limit, 100)) : 10;
     const data = safeLimit === undefined ? pointsFilteredResult : pointsFilteredResult.slice(0, safeLimit);
-    const summaryRows = data;
+    // Summary cards must represent every row matching the active filters, not
+    // only the visible Top 5/20/100 leaderboard slice.
+    const summaryRows = pointsFilteredResult;
     const summary = {
       electricianCount: summaryRows.length,
       totalPoints: summaryRows.reduce((sum, electrician) => sum + Number(allTime ? electrician.totalPoints : electrician.periodPoints ?? 0), 0),

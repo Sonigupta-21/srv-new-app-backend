@@ -97,10 +97,10 @@ export class AppIconService {
     await this.appIconRepository.update({ isActive: true }, { isActive: false });
   }
 
-  private assertActivatable(icon: Pick<AppIcon, 'nativeKey'>) {
-    if (!isBundledAppIconKey(icon.nativeKey)) {
+  private assertActivatable(icon: Pick<AppIcon, 'nativeKey' | 'imageUrl'>) {
+    if (!isBundledAppIconKey(icon.nativeKey) && !icon.imageUrl) {
       throw new BadRequestException(
-        'This image is not bundled in the installed mobile app and cannot be used as a launcher icon',
+        'This app icon has no image and cannot be activated',
       );
     }
   }

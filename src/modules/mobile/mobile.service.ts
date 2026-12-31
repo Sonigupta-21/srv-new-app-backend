@@ -36,6 +36,7 @@ import { extractQrCodeCandidates } from '../../common/utils/qr-code.util';
 import { hasBankTransferDestination } from '../../common/utils/bank-transfer.util';
 import { isQrRedeemable } from '../../common/utils/qr-eligibility.util';
 import { resolveSpendableRewardBalance } from '../../common/utils/reward-balance.util';
+import { getElectricianInactivityMilestone, getElectricianReminderDate } from './electrician-inactivity';
 import { InactivityNotificationService } from '../notification/inactivity-notification.service';
 
 const PRODUCT_ORDER_STATUS_LABELS: Record<ProductOrderStatus, string> = {
@@ -1014,6 +1015,64 @@ export class MobileService {
     };
 
     return roleMap[normalized] ?? null;
+  }
+
+  async claimElectricianInactivityPopup(userId: string, role: string) {
+    if (role !== UserRole.ELECTRICIAN) return { popup: null };
+
+    const electrician = await this.electricianRepository.findOne({
+      where: { id: userId },
+      select: ['id', 'name', 'status', 'firstAppLoginAt', 'joinedDate'],
+    });
+    if (!electrician || electrician.status === UserStatus.PENDING || electrician.status === UserStatus.SUSPENDED) {
+      return { popup: null };
+    }
+
+    const latestScan = await this.scanRepository.findOne({
+      where: { userId, role: UserRole.ELECTRICIAN },
+      select: ['scannedAt'],
+      order: { scannedAt: 'DESC' },
+    });
+    const cycleStartedAt = latestScan?.scannedAt ?? electrician.firstAppLoginAt ?? electrician.joinedDate;
+    if (!cycleStartedAt) return { popup: null };
+
+    const now = new Date();
+    const cycleDate = new Date(cycleStartedAt);
+    const reminder = getElectricianInactivityMilestone(latestScan?.scannedAt ? new Date(latestScan.scannedAt) : null, now);
+    if (!reminder) return { popup: null };
+
+    // The seven-day key is fixed for this scan cycle. Inactive reminders use
+    // today's India date, so they can appear once per day across all devices.
+    const deliveryDate = getElectricianReminderDate(reminder.milestone, cycleDate, now);
+    const claimed: { milestone: string }[] = await this.dataSource.query(
+      `INSERT INTO "electrician_inactivity_reminder_deliveries"
+        ("electricianId", "cycleStartedAt", "milestone", "deliveryDate")
+       VALUES ($1::text, $2::timestamptz, $3, $4::date)
+       ON CONFLICT DO NOTHING
+       RETURNING "milestone"`,
+      [electrician.id, cycleStartedAt, reminder.milestone, deliveryDate],
+    );
+    if (claimed.length === 0) return { popup: null };
+
+    const firstName = electrician.name?.trim().split(/\s+/)[0] || 'Electrician';
+    if (reminder.milestone === 'inactive') {
+      return {
+        popup: {
+          kind: 'inactive',
+          title: 'Your scan activity is inactive',
+          message: `Hi ${firstName}, scan your products to stay active with SRV Electricals. Your scan activity is currently inactive; scan now to become active again.`,
+        },
+      };
+    }
+
+    const days = reminder.daysRemaining;
+    return {
+      popup: {
+        kind: reminder.milestone,
+        title: `${days} ${days === 1 ? 'day' : 'days'} left to stay active`,
+        message: `Hi ${firstName}, scan your products to stay active with SRV Electricals. Your scan activity will be marked inactive in ${days} ${days === 1 ? 'day' : 'days'} if you do not scan.`,
+      },
+    };
   }
 
   async getNotifications(userId?: string, role?: string) {

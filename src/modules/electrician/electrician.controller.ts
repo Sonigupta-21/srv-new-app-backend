@@ -112,12 +112,13 @@ export class ElectricianController {
     @Query('from') from: string,
     @Query('to') to: string,
     @Query('sortBy') sortBy = 'points',
-    @Query('limit') limit = '10',
+    @Query('limit') limit = 'all',
     @Query('dealerId') dealerId?: string,
     @Query('minPoints') minPoints?: string,
     @Query('includeSummary') includeSummary?: string,
+    @Query('full') full?: string,
   ) {
-    const parsedLimit = limit === 'all' ? undefined : parseInt(limit, 10);
+    const parsedLimit = full === 'true' || limit === 'all' ? undefined : parseInt(limit, 10);
     return this.electricianService.getTop(
       from, to, sortBy, parsedLimit, dealerId,
       minPoints === undefined ? undefined : Number(minPoints),

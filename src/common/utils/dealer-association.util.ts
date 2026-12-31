@@ -1,6 +1,6 @@
 /** Aliases are internal constants, never request input. Explicit dealer IDs take priority. */
 export function dealerAssociationSql(electrician: string, dealer: string): string {
-  return `(${electrician}."dealerId" = ${dealer}.id
+  return `(${electrician}."dealerId"::text = ${dealer}.id::text
     OR (${electrician}."dealerId" IS NULL AND (
       (NULLIF(BTRIM(${electrician}."fallbackDealerCode"), '') IS NOT NULL
         AND UPPER(BTRIM(${electrician}."fallbackDealerCode")) = UPPER(BTRIM(${dealer}."dealerCode")))

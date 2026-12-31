@@ -55,6 +55,15 @@ export class MobileController {
     return this.mobileService.trackActivity(req.user.id, req.user.role, body);
   }
 
+  @Post('electrician-inactivity/popup')
+  @UseGuards(MobileJwtGuard)
+  @ApiBearerAuth('JWT-auth')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({ summary: 'Claim the current electrician scan inactivity popup' })
+  claimElectricianInactivityPopup(@Request() req: any) {
+    return this.mobileService.claimElectricianInactivityPopup(req.user.id, req.user.role);
+  }
+
   // ── Banners ────────────────────────────────────────────────────────────────
 
   @Get('banners')

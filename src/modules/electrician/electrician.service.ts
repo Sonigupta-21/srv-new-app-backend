@@ -1363,8 +1363,8 @@ export class ElectricianService {
         }),
         periodPoints: s ? Number(s.periodPoints) : 0,
         periodScans: s ? Number(s.periodScans) : 0,
-        periodRedemptions: r ? Number(r.count) : 0,
-        periodRedeemedPoints: r ? Number(r.points) : 0,
+        periodRedemptions: r?.count ?? 0,
+        periodRedeemedPoints: r?.points ?? 0,
       };
     });
 
